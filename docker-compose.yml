@@ -1,0 +1,16 @@
+services:
+  fuel-bot:
+    build: ./bot
+    container_name: fuel-price-bot
+    restart: unless-stopped
+    environment:
+      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
+      - FPQ_SUBSCRIBER_TOKEN=${FPQ_SUBSCRIBER_TOKEN}
+      - FPQ_GEO_REGION_LEVEL=2
+      - FPQ_GEO_REGION_ID=1
+      - FPQ_DEFAULT_REGION_NAME=Brisbane
+      - DISCORD_CHANNEL_ID=your-discord-channel-id
+      - DAILY_ALERT_HOUR=7
+      - TZ=Australia/Brisbane
+    env_file:
+      - .env
