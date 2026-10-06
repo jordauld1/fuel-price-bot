@@ -3,6 +3,10 @@ services:
     build: ./bot
     container_name: fuel-price-bot
     restart: unless-stopped
+    # Run as the host user so ./data stays owned by you, not root
+    user: "${UID:-1000}:${GID:-1000}"
+    volumes:
+      - ./data:/app/data
     environment:
       - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
       - FPQ_SUBSCRIBER_TOKEN=${FPQ_SUBSCRIBER_TOKEN}

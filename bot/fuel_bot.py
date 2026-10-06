@@ -5,20 +5,28 @@ plus a scheduled daily alert.
 
 Commands:
   /fuel           - Best prices (default: Brisbane, major brands, top 3)
+  /fuel-cycle     - Where we are in the price cycle, and whether to buy now
+  /fuel-chart     - Price history chart
   /fuel-now       - Trigger the daily alert immediately
   /fuel-regions   - List available regions
   /fuel-types     - List available fuel types
   /fuel-brands    - List available brands
 """
 
+import asyncio
 import os
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, time, timezone, timedelta
 
 import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+
+import analysis
+import charts
+import sources
+import store
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -43,6 +51,20 @@ DAILY_ALERT_HOUR = int(os.environ.get("DAILY_ALERT_HOUR", "7"))
 DAILY_FUEL_IDS: set[int] = {2, 12, 5, 8, 3, 19}  # ULP, E10, P95, P98, Diesel, E85
 
 COUNTRY_ID = 21  # Australia
+
+# Price history & cycle tracking
+SNAPSHOT_MINUTES = int(os.environ.get("SNAPSHOT_MINUTES", "30"))
+HISTORY_MONTHS = int(os.environ.get("HISTORY_MONTHS", "18"))
+CYCLE_FUEL_ID = int(os.environ.get("CYCLE_FUEL_ID", "2"))  # Unleaded
+BUY_MARGIN = float(os.environ.get("CYCLE_BUY_MARGIN", "10"))
+CYCLE_ALERTS = os.environ.get("CYCLE_ALERTS", "true").lower() in ("1", "true", "yes")
+DAILY_CHART_DAYS = int(os.environ.get("DAILY_CHART_DAYS", "90"))  # 0 disables
+
+# Which wholesale series each fuel is measured against. E10 is sold off the
+# ULP terminal price; premium grades carry their own margins so get none.
+TGP_PRODUCT = {2: "ULP", 12: "ULP", 3: "Diesel", 14: "Diesel"}
+CYCLE_FUELS = {2: "Unleaded", 12: "E10"}
+CHART_FUELS = {2: "Unleaded", 12: "E10", 5: "Premium 95", 8: "Premium 98", 3: "Diesel", 14: "Premium Diesel"}
 
 AEST = timezone(timedelta(hours=10))
 
@@ -91,13 +113,34 @@ async def get_session() -> aiohttp.ClientSession:
     return _session
 
 
-async def api_get(path: str, params: dict | None = None) -> dict:
+# Separate session for public data sources, so the FPQ subscriber token in
+# the default headers is never sent to third parties.
+_public_session: aiohttp.ClientSession | None = None
+
+
+async def get_public_session() -> aiohttp.ClientSession:
+    global _public_session
+    if _public_session is None or _public_session.closed:
+        _public_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
+    return _public_session
+
+
+async def api_get(path: str, params: dict | None = None, attempts: int = 3) -> dict:
     session = await get_session()
     params = params or {}
     params["countryId"] = str(COUNTRY_ID)
-    async with session.get(f"{FPQ_BASE}{path}", params=params) as resp:
-        resp.raise_for_status()
-        return await resp.json()
+    for attempt in range(1, attempts + 1):
+        try:
+            async with session.get(
+                f"{FPQ_BASE}{path}", params=params, timeout=aiohttp.ClientTimeout(total=60)
+            ) as resp:
+                resp.raise_for_status()
+                return await resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            if attempt == attempts:
+                raise
+            log.warning("API %s failed (attempt %d/%d), retrying", path, attempt, attempts)
+            await asyncio.sleep(5 * attempt)
 
 
 async def load_reference_data():
@@ -320,6 +363,163 @@ async def brand_autocomplete(
 
 
 # ---------------------------------------------------------------------------
+# Price history & cycle tracking
+# ---------------------------------------------------------------------------
+
+
+def build_stats(fuel_id: int, days_back: int):
+    """Daily stats for the default region from stored history (blocking)."""
+    today = datetime.now(AEST).date()
+    start = today - timedelta(days=days_back)
+    changes = store.load_changes(
+        fuel_id, datetime.combine(start - timedelta(days=analysis.STALE_DAYS), time())
+    )
+    days = [start + timedelta(days=i) for i in range(days_back + 1)]
+    stats = analysis.daily_stats(changes, days, store.covered_days(start))
+    product = TGP_PRODUCT.get(fuel_id)
+    if product:
+        analysis.attach_tgp(stats, store.load_tgp(product, start - timedelta(days=10)))
+    return stats, changes
+
+
+def build_cycle(fuel_id: int, chart_days: int = 0):
+    """Cycle status (and optionally a chart) for a fuel (blocking)."""
+    stats, changes = build_stats(fuel_id, 400)
+    now = datetime.now(AEST).replace(tzinfo=None)
+    active_since = (now - timedelta(days=analysis.STALE_DAYS)).strftime("%Y-%m-%d %H:%M")
+    share = 0.0
+    # The 24h comparison is only meaningful if we were observing yesterday.
+    if (now.date() - timedelta(days=1)) in store.covered_days(now.date() - timedelta(days=1)):
+        share, _ = analysis.hike_in_progress([c for c in changes if c[1] >= active_since], now)
+    status = analysis.cycle_status(stats, now.date(), hike_share=share, buy_margin=BUY_MARGIN)
+    chart = None
+    if chart_days and stats:
+        window = [s for s in stats if (now.date() - s.day).days <= chart_days]
+        if window:
+            hike_days = [stats[i].day for i in analysis.find_hikes(stats)]
+            chart = charts.render(
+                window,
+                title=f"{CHART_FUELS.get(fuel_id, 'Fuel')} — {DEFAULT_REGION_NAME}, last {chart_days} days",
+                hike_days=[d for d in hike_days if d >= window[0].day],
+                buy_margin=BUY_MARGIN if fuel_id in CYCLE_FUELS else None,
+            )
+    return status, chart
+
+
+def cycle_field_text(st: analysis.CycleStatus) -> str:
+    text = f"**{st.emoji} {st.headline}**\n{st.advice()}"
+    if st.days_since_hike is not None and st.typical_length and st.phase != "unclear":
+        text += f"\n-# Day {st.days_since_hike} since last restoration · typical cycle ~{st.typical_length} days"
+    return text
+
+
+def chart_file(buf) -> discord.File:
+    return discord.File(buf, filename="chart.png")
+
+
+async def record_snapshot(sites: list[dict], prices: list[dict]):
+    """Store the current state of every station as price-change rows."""
+    site_rows = [
+        (s["S"], s.get("N", ""), s.get("B"), s.get("A", ""), s.get("Lat"), s.get("Lng"))
+        for s in sites
+    ]
+    change_rows = []
+    for p in prices:
+        try:
+            ts = datetime.fromisoformat(p["TransactionDateUtc"][:19])
+        except (KeyError, ValueError):
+            continue
+        cents = p["Price"] / 10.0
+        if 50 <= cents <= 600:
+            change_rows.append((p["SiteId"], p["FuelId"], sources.utc_to_local(ts), cents))
+    await asyncio.to_thread(store.upsert_sites, site_rows)
+    added = await asyncio.to_thread(store.add_changes, change_rows, "api")
+    if prices:
+        await asyncio.to_thread(store.mark_coverage, [datetime.now(AEST).date()], "api")
+    return added
+
+
+async def sync_reference_history():
+    """Refresh sites and wholesale prices, and backfill any newly published open data."""
+    try:
+        data = await api_get(
+            "/Subscriber/GetFullSiteDetails",
+            {"geoRegionLevel": str(DEFAULT_REGION_LEVEL), "geoRegionId": str(DEFAULT_REGION_ID)},
+        )
+        await record_snapshot(data.get("S", []), [])
+    except Exception:
+        log.exception("Site refresh failed")
+    session = await get_public_session()
+    try:
+        await sources.refresh_tgp(session, asyncio.to_thread)
+    except Exception:
+        log.exception("TGP refresh failed")
+    try:
+        await sources.ingest_open_data(session, HISTORY_MONTHS, asyncio.to_thread)
+    except Exception:
+        log.exception("Open data backfill failed")
+
+
+async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
+    """Post once when the cycle enters a buy window or a restoration starts."""
+    if not (CYCLE_ALERTS and DAILY_CHANNEL_ID):
+        return
+    status, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
+    if status.phase not in ("low", "hike"):
+        return
+    if await asyncio.to_thread(store.kv_get, "alerted_phase") == status.phase:
+        return
+    channel = bot.get_channel(DAILY_CHANNEL_ID)
+    if not channel:
+        return
+
+    embed = discord.Embed(
+        title=f"{status.emoji} {status.headline}",
+        description=status.advice(),
+        color=0xD63031 if status.phase == "hike" else 0x00B894,
+        timestamp=datetime.now(AEST),
+    )
+    best = find_best_prices(sites, prices, fuel_ids={CYCLE_FUEL_ID}, top_n=3)
+    for fuel_name, entries in best.items():
+        embed.add_field(
+            name=f"Cheapest {fuel_name} right now",
+            value="\n".join(
+                f"**{e['price']:.1f}¢** — {e['brand']}, {e['station']}" for e in entries
+            ),
+            inline=False,
+        )
+    embed.set_footer(text=f"{CYCLE_FUELS.get(CYCLE_FUEL_ID, '')} cycle alert · {DEFAULT_REGION_NAME}")
+    await channel.send(embed=embed)
+    await asyncio.to_thread(store.kv_set, "alerted_phase", status.phase)
+    log.info("Cycle alert sent: %s", status.phase)
+
+
+@tasks.loop(minutes=SNAPSHOT_MINUTES)
+async def snapshot_loop():
+    try:
+        sites, prices = await fetch_prices(DEFAULT_REGION_LEVEL, DEFAULT_REGION_ID)
+        added = await record_snapshot(sites, prices)
+        log.info("Snapshot: %d prices, %d new changes", len(prices), added)
+        await maybe_send_cycle_alert(sites, prices)
+    except Exception:
+        log.exception("Snapshot failed")
+
+
+@tasks.loop(hours=12)
+async def history_sync_loop():
+    await sync_reference_history()
+    # Start snapshotting only once history is in place, so the first cycle
+    # check doesn't run against an empty database.
+    if not snapshot_loop.is_running():
+        snapshot_loop.start()
+
+
+@history_sync_loop.before_loop
+async def _before_history_sync():
+    await bot.wait_until_ready()
+
+
+# ---------------------------------------------------------------------------
 # Bot setup
 # ---------------------------------------------------------------------------
 
@@ -330,6 +530,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 @bot.event
 async def on_ready():
     log.info("Bot ready as %s (ID: %s)", bot.user, bot.user.id)
+    await asyncio.to_thread(store.init)
     await load_reference_data()
     try:
         synced = await bot.tree.sync()
@@ -344,6 +545,11 @@ async def on_ready():
             log.info("Daily alert scheduled for %d:00 AEST in channel %s", DAILY_ALERT_HOUR, DAILY_CHANNEL_ID)
     else:
         log.warning("DISCORD_CHANNEL_ID not set — daily alerts disabled")
+
+    # History: sync wholesale + open data first (the initial backfill can take
+    # a few minutes); the sync loop then starts live snapshots.
+    if not history_sync_loop.is_running():
+        history_sync_loop.start()
 
 
 # ---------------------------------------------------------------------------
@@ -365,11 +571,27 @@ async def send_daily_alert(channel: discord.abc.Messageable):
         brands_label="Cheapest from major retailers",
         top_n=1,
     )
-    await channel.send(embed=embed)
+    file = None
+    try:
+        status, chart = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID, DAILY_CHART_DAYS)
+        if status.phase != "unknown":
+            embed.add_field(
+                name=f"📉 Price cycle ({CYCLE_FUELS.get(CYCLE_FUEL_ID, 'Fuel')})",
+                value=cycle_field_text(status),
+                inline=False,
+            )
+        if chart:
+            file = chart_file(chart)
+            embed.set_image(url="attachment://chart.png")
+    except Exception:
+        log.exception("Cycle analysis failed; sending prices only")
+    if file:
+        await channel.send(embed=embed, file=file)
+    else:
+        await channel.send(embed=embed)
 
 
-import datetime as _dt
-_alert_time = _dt.time(hour=DAILY_ALERT_HOUR, minute=0, tzinfo=AEST)
+_alert_time = time(hour=DAILY_ALERT_HOUR, minute=0, tzinfo=AEST)
 
 
 @tasks.loop(time=[_alert_time])
@@ -618,6 +840,101 @@ async def fuel_brands_command(interaction: discord.Interaction):
     )
     embed.set_footer(text="⭐ = Major brand (default filter) • Use /fuel brands:All to include all")
     await interaction.response.send_message(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# /fuel-cycle and /fuel-chart — history-based commands (default region only)
+# ---------------------------------------------------------------------------
+
+
+@bot.tree.command(
+    name="fuel-cycle",
+    description=f"Where {DEFAULT_REGION_NAME} is in the price cycle, and whether to buy now",
+)
+@app_commands.describe(fuel_type="Fuel to analyse (default: Unleaded)")
+@app_commands.choices(
+    fuel_type=[app_commands.Choice(name=n, value=fid) for fid, n in CYCLE_FUELS.items()]
+)
+async def fuel_cycle_command(
+    interaction: discord.Interaction,
+    fuel_type: app_commands.Choice[int] | None = None,
+):
+    await interaction.response.defer(thinking=True)
+    fuel_id = fuel_type.value if fuel_type else CYCLE_FUEL_ID
+    try:
+        st, chart = await asyncio.to_thread(build_cycle, fuel_id, 120)
+        embed = discord.Embed(
+            title=f"{st.emoji} {st.headline}",
+            description=st.advice(),
+            color={"hike": 0xD63031, "low": 0x00B894, "falling": 0xFDCB6E}.get(st.phase, 0x636E72),
+            timestamp=datetime.now(AEST),
+        )
+        s = st.latest
+        if s is not None:
+            embed.add_field(name="Median", value=f"{s.median:.1f}¢", inline=True)
+            embed.add_field(name="Cheapest 10%", value=f"≤ {s.p10:.1f}¢", inline=True)
+            if s.tgp is not None:
+                embed.add_field(
+                    name="Wholesale (TGP)", value=f"{s.tgp:.1f}¢ (margin {s.margin:+.1f}¢)", inline=True
+                )
+        if st.last_hike:
+            embed.add_field(
+                name="Last restoration",
+                value=f"{st.last_hike:%d %b} ({st.days_since_hike} days ago)",
+                inline=True,
+            )
+        if st.cycle_lengths:
+            embed.add_field(
+                name="Recent cycle lengths",
+                value=", ".join(f"{n}d" for n in st.cycle_lengths[-5:]),
+                inline=True,
+            )
+        embed.set_footer(text=f"{CYCLE_FUELS[fuel_id]} · {DEFAULT_REGION_NAME} · buy zone = wholesale + {BUY_MARGIN:.0f}¢")
+        if chart:
+            embed.set_image(url="attachment://chart.png")
+            await interaction.followup.send(embed=embed, file=chart_file(chart))
+        else:
+            await interaction.followup.send(embed=embed)
+    except Exception:
+        log.exception("Error in /fuel-cycle")
+        await interaction.followup.send("❌ Couldn't analyse the price cycle. Try again later.")
+
+
+@bot.tree.command(
+    name="fuel-chart", description=f"Chart fuel price history for {DEFAULT_REGION_NAME}"
+)
+@app_commands.describe(fuel_type="Fuel to chart (default: Unleaded)", days="How far back (14-540, default 90)")
+@app_commands.choices(
+    fuel_type=[app_commands.Choice(name=n, value=fid) for fid, n in CHART_FUELS.items()]
+)
+async def fuel_chart_command(
+    interaction: discord.Interaction,
+    fuel_type: app_commands.Choice[int] | None = None,
+    days: app_commands.Range[int, 14, 540] = 90,
+):
+    await interaction.response.defer(thinking=True)
+    fuel_id = fuel_type.value if fuel_type else CYCLE_FUEL_ID
+    try:
+        def make():
+            stats, _ = build_stats(fuel_id, days)
+            if not stats:
+                return None
+            hikes = [stats[i].day for i in analysis.find_hikes(stats)] if fuel_id in CYCLE_FUELS else []
+            return charts.render(
+                stats,
+                title=f"{CHART_FUELS[fuel_id]} — {DEFAULT_REGION_NAME}, last {days} days",
+                hike_days=hikes,
+                buy_margin=BUY_MARGIN if fuel_id in CYCLE_FUELS else None,
+            )
+
+        chart = await asyncio.to_thread(make)
+        if chart is None:
+            await interaction.followup.send("No price history stored for that period yet.")
+            return
+        await interaction.followup.send(file=chart_file(chart))
+    except Exception:
+        log.exception("Error in /fuel-chart")
+        await interaction.followup.send("❌ Couldn't build the chart. Try again later.")
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY fuel_bot.py .
+COPY *.py .
+
+ENV MPLCONFIGDIR=/tmp/matplotlib \
+    FUEL_DB_PATH=/app/data/fuel.db
 
 CMD ["python", "-u", "fuel_bot.py"]
