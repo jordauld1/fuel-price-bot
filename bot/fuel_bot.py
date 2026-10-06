@@ -56,7 +56,10 @@ COUNTRY_ID = 21  # Australia
 SNAPSHOT_MINUTES = int(os.environ.get("SNAPSHOT_MINUTES", "30"))
 HISTORY_MONTHS = int(os.environ.get("HISTORY_MONTHS", "18"))
 CYCLE_FUEL_ID = int(os.environ.get("CYCLE_FUEL_ID", "2"))  # Unleaded
-BUY_MARGIN = float(os.environ.get("CYCLE_BUY_MARGIN", "10"))
+# Optional tuning of the calibrated buy zone (share of the typical cycle swing
+# above the typical trough margin); see analysis.py for how it's derived.
+if os.environ.get("CYCLE_BUY_SLACK"):
+    analysis.BUY_SLACK = float(os.environ["CYCLE_BUY_SLACK"])
 CYCLE_ALERTS = os.environ.get("CYCLE_ALERTS", "true").lower() in ("1", "true", "yes")
 DAILY_CHART_DAYS = int(os.environ.get("DAILY_CHART_DAYS", "90"))  # 0 disables
 
@@ -377,21 +380,21 @@ def build_stats(fuel_id: int, days_back: int):
     days = [start + timedelta(days=i) for i in range(days_back + 1)]
     stats = analysis.daily_stats(changes, days, store.covered_days(start))
     product = TGP_PRODUCT.get(fuel_id)
-    if product:
-        analysis.attach_tgp(stats, store.load_tgp(product, start - timedelta(days=10)))
-    return stats, changes
+    tgp = store.load_tgp(product, start - timedelta(days=30)) if product else {}
+    analysis.attach_tgp(stats, tgp)
+    return stats, changes, tgp
 
 
 def build_cycle(fuel_id: int, chart_days: int = 0):
     """Cycle status (and optionally a chart) for a fuel (blocking)."""
-    stats, changes = build_stats(fuel_id, 400)
+    stats, changes, tgp = build_stats(fuel_id, 400)
     now = datetime.now(AEST).replace(tzinfo=None)
     active_since = (now - timedelta(days=analysis.STALE_DAYS)).strftime("%Y-%m-%d %H:%M")
     share = 0.0
     # The 24h comparison is only meaningful if we were observing yesterday.
     if (now.date() - timedelta(days=1)) in store.covered_days(now.date() - timedelta(days=1)):
         share, _ = analysis.hike_in_progress([c for c in changes if c[1] >= active_since], now)
-    status = analysis.cycle_status(stats, now.date(), hike_share=share, buy_margin=BUY_MARGIN)
+    status = analysis.cycle_status(stats, now.date(), hike_share=share, tgp_history=tgp)
     chart = None
     if chart_days and stats:
         window = [s for s in stats if (now.date() - s.day).days <= chart_days]
@@ -401,7 +404,7 @@ def build_cycle(fuel_id: int, chart_days: int = 0):
                 window,
                 title=f"{CHART_FUELS.get(fuel_id, 'Fuel')} — {DEFAULT_REGION_NAME}, last {chart_days} days",
                 hike_days=[d for d in hike_days if d >= window[0].day],
-                buy_margin=BUY_MARGIN if fuel_id in CYCLE_FUELS else None,
+                buy_margin=status.buy_threshold if fuel_id in CYCLE_FUELS else None,
             )
     return status, chart
 
@@ -465,6 +468,11 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
     if not (CYCLE_ALERTS and DAILY_CHANNEL_ID):
         return
     status, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
+    if status.phase == "unclear":
+        # Silently re-arm, so the first real low or hike after a disrupted
+        # stretch always gets announced.
+        await asyncio.to_thread(store.kv_set, "alerted_phase", "unclear")
+        return
     if status.phase not in ("low", "hike"):
         return
     if await asyncio.to_thread(store.kv_get, "alerted_phase") == status.phase:
@@ -574,7 +582,7 @@ async def send_daily_alert(channel: discord.abc.Messageable):
     file = None
     try:
         status, chart = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID, DAILY_CHART_DAYS)
-        if status.phase != "unknown":
+        if status.latest is not None:
             embed.add_field(
                 name=f"📉 Price cycle ({CYCLE_FUELS.get(CYCLE_FUEL_ID, 'Fuel')})",
                 value=cycle_field_text(status),
@@ -889,7 +897,12 @@ async def fuel_cycle_command(
                 value=", ".join(f"{n}d" for n in st.cycle_lengths[-5:]),
                 inline=True,
             )
-        embed.set_footer(text=f"{CYCLE_FUELS[fuel_id]} · {DEFAULT_REGION_NAME} · buy zone = wholesale + {BUY_MARGIN:.0f}¢")
+        cal = st.calibration
+        basis = f"learned from last {cal.cycles} cycles" if cal and cal.cycles else "default until cycles are observed"
+        embed.set_footer(
+            text=f"{CYCLE_FUELS[fuel_id]} · {DEFAULT_REGION_NAME} · buy zone = wholesale + "
+            f"{st.buy_threshold:.1f}¢ ({basis})"
+        )
         if chart:
             embed.set_image(url="attachment://chart.png")
             await interaction.followup.send(embed=embed, file=chart_file(chart))
@@ -916,15 +929,18 @@ async def fuel_chart_command(
     fuel_id = fuel_type.value if fuel_type else CYCLE_FUEL_ID
     try:
         def make():
-            stats, _ = build_stats(fuel_id, days)
+            stats, _, _ = build_stats(fuel_id, days)
             if not stats:
                 return None
-            hikes = [stats[i].day for i in analysis.find_hikes(stats)] if fuel_id in CYCLE_FUELS else []
+            hikes, buy = [], None
+            if fuel_id in CYCLE_FUELS:
+                hikes = [stats[i].day for i in analysis.find_hikes(stats)]
+                buy = build_cycle(fuel_id)[0].buy_threshold  # calibrated on full history
             return charts.render(
                 stats,
                 title=f"{CHART_FUELS[fuel_id]} — {DEFAULT_REGION_NAME}, last {days} days",
                 hike_days=hikes,
-                buy_margin=BUY_MARGIN if fuel_id in CYCLE_FUELS else None,
+                buy_margin=buy,
             )
 
         chart = await asyncio.to_thread(make)

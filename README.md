@@ -55,18 +55,33 @@ Discord slash command or daily schedule
 
 Brisbane unleaded runs a retail price cycle: prices jump 40–50 c/L over a day or two (a *restoration*), then slide back down over five or six weeks, then jump again. Diesel mostly just follows wholesale.
 
-Raw prices are a poor guide to "is this the bottom?" because the whole cycle moves with wholesale costs: in 2026 the floor moved from about 155¢ to 240¢. So the bot measures the **margin**: the median Brisbane street price minus the [terminal gate price](https://www.aip.com.au/historical-ulp-and-diesel-tgp-data) (TGP), the daily wholesale price published by the Australian Institute of Petroleum. Cycle troughs sit at about 0–10 c/L over TGP, wherever wholesale happens to be.
+Raw prices are a poor guide to "is this the bottom?" because the whole cycle moves with wholesale costs: in 2026 the floor moved from about 155¢ to 240¢. So the bot measures the **margin**: the median Brisbane street price minus the [terminal gate price](https://www.aip.com.au/historical-ulp-and-diesel-tgp-data) (TGP), the daily wholesale price published by the Australian Institute of Petroleum.
+
+No threshold is a fixed number of cents, since a fixed number would drift out of date with inflation or a changing market. Each one is either a share of the price level or **calibrated from the last six cycles in the data**:
+
+- **Typical trough** and **typical swing**: the median lowest margin and peak-to-trough swing of recent cycles (in 2025 about +4¢ and 47¢)
+- **Buy zone**: typical trough + 12% of the typical swing (about wholesale + 9¢ in 2025)
+- **Restoration**: the margin jumps by 6% of the wholesale price within 3 days
+- **Unsettled wholesale**: wholesale's 14-day range is more than a third of the typical swing
+- **Suspended cycle**: no restoration for more than 1.6× the typical cycle length
 
 | Phase | Rule | What the bot says |
 |-------|------|-------------------|
-| 🚨 Hike | ≥10% of stations up ≥15¢ in 24h, or the margin jumped ≥15¢ in the last 3 days | Fill up now at a station that hasn't raised yet |
-| 🟢 Low | Margin ≤ `CYCLE_BUY_MARGIN` (10¢) and no longer falling | Good time to buy; a hike usually follows within days |
-| 🟡 Falling | Anything else after a hike | Wait if you can, with an estimate of days to the low |
-| ⚪ Unclear | No restoration for >1.6× the typical cycle | Prices are tracking wholesale; buy as needed |
+| 🚨 Hike | ≥10% of stations up 6%+ in 24h, or a restoration in the last 2 days | Fill up now at a station that hasn't raised yet |
+| ⚪ No regular cycle | Wholesale unsettled, or cycle suspended | States the margin, no buy/wait call |
+| ❔ Learning | Fewer than 3 recent days of data, so the trend is unknown | States the margin, no buy/wait call |
+| 🟢 Low | Margin in the buy zone and no longer falling | Good time to buy; a hike usually follows within days |
+| 🟡 Falling | Anything else | Wait if you can, with an estimate of days to the low |
 
-The bot posts a channel alert once each time the cycle enters the **Low** or **Hike** phase, and the daily alert always includes the current phase.
+The bot posts a channel alert once each time the cycle enters the **Low** or **Hike** phase, and the daily alert always includes the current phase. If the wholesale figure is more than a few days old, the message says so.
 
-**Backtest (Brisbane ULP, Apr 2025 – Aug 2026):** replaying the bot's own rule day by day over 9 complete cycles, the first "Low" signal of each cycle came within 0–5¢ of that cycle's lowest median price in 8 of them, and exactly at the low in 5. It fired 2–13 days before the next restoration. The miss was March 2026, when a wholesale spike squeezed margins and prices then kept rising with wholesale. Buying on that signal was still the right call. This is a heuristic, not a forecast.
+**Backtest (Brisbane ULP, May 2025 – Aug 2026).** The bot's own rules were replayed day by day.
+
+- **Normal market (May 2025 – Feb 2026):** 0 of 304 days were classed as "no regular cycle". The first "Low" signal of each of 7 cycles came within 0–5¢ of that cycle's lowest median price (exactly at it in 5), 2–13 days before the next restoration.
+- **War-disrupted market (Mar – Aug 2026):** 118 of 185 days were classed as "no regular cycle". The one earlier false buy signal (March 2026, when a wholesale spike squeezed margins) no longer fires. When the cycle briefly returned in May, the bot made normal calls again.
+- **Sensitivity:** a hike threshold of 4% picks up wholesale moves as false restorations, and 9% misses real ones; 6% sits between. Buy slack of 0.12–0.18 gives the same results, while 0.06 misses half the lows. The volatility and suspension settings change how much of 2026 is flagged, but none of the variants flagged a single normal day.
+
+These are heuristics, not forecasts. They can't predict which way wholesale moves next.
 
 ### Data sources
 
@@ -124,7 +139,7 @@ FPQ_DEFAULT_REGION_NAME=Brisbane
 DAILY_ALERT_HOUR=7
 ```
 
-Cycle tracking options (`SNAPSHOT_MINUTES`, `HISTORY_MONTHS`, `CYCLE_FUEL_ID`, `CYCLE_BUY_MARGIN`, `CYCLE_ALERTS`, `DAILY_CHART_DAYS`) are documented in `.env.example`.
+Cycle tracking options (`SNAPSHOT_MINUTES`, `HISTORY_MONTHS`, `CYCLE_FUEL_ID`, `CYCLE_BUY_SLACK`, `CYCLE_ALERTS`, `DAILY_CHART_DAYS`) are documented in `.env.example`.
 
 ### 5. Discover Available Regions, Brands, and Fuel Types
 

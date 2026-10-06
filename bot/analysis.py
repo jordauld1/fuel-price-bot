@@ -8,8 +8,12 @@ wholesale, then another restoration. Diesel generally doesn't cycle.
 Raw prices make a poor yardstick for "is this the bottom?" because the whole
 cycle moves with wholesale costs (it shifted ~70c/L in 2026). So the cycle is
 measured on the *margin*: the median street price minus the Brisbane terminal
-gate price (TGP), the wholesale price published daily by AIP. Troughs sit at
-roughly 0-10 c/L over TGP regardless of where wholesale is.
+gate price (TGP), the wholesale price published daily by AIP.
+
+No threshold here is a fixed number of cents. Each is either a share of the
+price level or calibrated from the cycles in the data itself (typical trough
+margin, typical peak-to-trough swing), so the rules keep working as prices
+inflate or the market changes shape.
 """
 
 from __future__ import annotations
@@ -18,12 +22,29 @@ import statistics
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-# A day-over-day jump in margin at least this large (within LOOKBACK days)
-# is treated as a restoration.
-HIKE_JUMP = 15.0
+# A jump in margin of at least this share of the price level, within
+# LOOKBACK days, is a restoration. (2025 restorations were 21-38% of TGP.)
+HIKE_JUMP_PCT = 0.06
 HIKE_LOOKBACK_DAYS = 3
 # After a hike, skip this many days before looking for the next one.
 HIKE_REFRACTORY_DAYS = 10
+
+# Buy zone = typical trough margin + this share of the typical cycle swing.
+BUY_SLACK = 0.12
+# Wholesale is "unsettled" when its 14-day range exceeds this share of the
+# typical cycle swing. Calm 2025 peaked at ~0.27; the 2026 war months ran 0.4-1.5.
+VOLATILITY_RATIO = 0.33
+VOLATILITY_WINDOW_DAYS = 14
+# No restoration for this many typical cycle lengths = cycle suspended.
+SUSPENDED_FACTOR = 1.6
+# Calibration uses up to this many recent complete cycles; needs at least MIN.
+CALIBRATION_CYCLES = 6
+MIN_CALIBRATION_CYCLES = 3
+# Fallbacks before enough cycles have been observed, as shares of wholesale.
+FALLBACK_TROUGH_PCT = 0.02
+FALLBACK_SWING_PCT = 0.28
+# Wholesale data older than this (calendar days) is flagged as stale.
+TGP_STALE_DAYS = 4
 
 MIN_SITES = 20
 STALE_DAYS = 60
@@ -36,6 +57,7 @@ class DayStat:
     p10: float           # price at the cheapest-10% mark across stations
     n: int               # stations with a valid price that day
     tgp: float | None = None
+    tgp_day: date | None = None  # publication date of the TGP used
 
     @property
     def margin(self) -> float | None:
@@ -106,6 +128,7 @@ def attach_tgp(stats: list[DayStat], tgp: dict[date, float], carry_days: int = 7
             j += 1
         if last is not None and (s.day - last).days <= carry_days:
             s.tgp = tgp[last]
+            s.tgp_day = last
 
 
 def _value(s: DayStat) -> float:
@@ -113,8 +136,13 @@ def _value(s: DayStat) -> float:
     return s.median if m is None else m
 
 
-def find_hikes(stats: list[DayStat]) -> list[int]:
+def _level(s: DayStat) -> float:
+    return s.tgp if s.tgp is not None else s.median
+
+
+def find_hikes(stats: list[DayStat], jump_pct: float | None = None) -> list[int]:
     """Indices into `stats` where a price restoration happened."""
+    jump_pct = HIKE_JUMP_PCT if jump_pct is None else jump_pct
     hikes: list[int] = []
     i = 0
     while i < len(stats):
@@ -124,7 +152,7 @@ def find_hikes(stats: list[DayStat]) -> list[int]:
             for p in stats[max(0, i - HIKE_LOOKBACK_DAYS) : i]
             if 1 <= (today.day - p.day).days <= HIKE_LOOKBACK_DAYS
         ]
-        if prior and _value(today) - min(prior) >= HIKE_JUMP:
+        if prior and _value(today) - min(prior) >= jump_pct * _level(today):
             hikes.append(i)
             skip_until = today.day + timedelta(days=HIKE_REFRACTORY_DAYS)
             while i < len(stats) and stats[i].day < skip_until:
@@ -135,14 +163,15 @@ def find_hikes(stats: list[DayStat]) -> list[int]:
 
 
 def hike_in_progress(
-    changes: list[tuple[int, str, float]], now: datetime, *, jump: float = HIKE_JUMP
+    changes: list[tuple[int, str, float]], now: datetime, *, jump_pct: float | None = None
 ) -> tuple[float, int]:
     """
     Early warning from the raw change log: the share of stations whose price
-    now is at least `jump` above what it was 24h ago. Restorations roll across
-    the city over a day or two, so this fires before the daily median moves.
-    Returns (fraction_up, stations_compared).
+    now is up by at least `jump_pct` on what it was 24h ago. Restorations roll
+    across the city over a day or two, so this fires before the daily median
+    moves. Returns (fraction_up, stations_compared).
     """
+    jump_pct = HIKE_JUMP_PCT if jump_pct is None else jump_pct
     cutoff = now - timedelta(hours=24)
     by_site: dict[int, list[tuple[datetime, float]]] = {}
     for site, ts, cents in changes:
@@ -154,23 +183,67 @@ def hike_in_progress(
         if not then:
             continue
         total += 1
-        if series[-1][1] - then[-1] >= jump:
+        if series[-1][1] - then[-1] >= jump_pct * then[-1]:
             up += 1
     return (up / total if total else 0.0), total
 
 
 @dataclass
+class Calibration:
+    """What a 'normal' cycle looks like, measured from recent cycles."""
+    trough: float          # typical lowest margin in a cycle, c/L
+    swing: float           # typical peak-to-trough margin swing, c/L
+    cycles: int            # complete cycles measured (0 = fallback values)
+    buy_slack: float = BUY_SLACK
+
+    @property
+    def buy_threshold(self) -> float:
+        return round(self.trough + self.buy_slack * self.swing, 1)
+
+
+def calibrate(stats: list[DayStat], hikes: list[int], *, buy_slack: float | None = None) -> Calibration:
+    buy_slack = BUY_SLACK if buy_slack is None else buy_slack
+    troughs, swings = [], []
+    for a, b in zip(hikes, hikes[1:]):
+        seg = [s for s in stats[a:b] if s.margin is not None]
+        if len(seg) < 10 or (stats[b].day - stats[a].day).days > 70:
+            continue  # gappy or not really a cycle
+        peak = max(s.margin for s in seg[:7])
+        trough = min(s.margin for s in seg)
+        troughs.append(trough)
+        swings.append(peak - trough)
+    troughs, swings = troughs[-CALIBRATION_CYCLES:], swings[-CALIBRATION_CYCLES:]
+    if len(troughs) >= MIN_CALIBRATION_CYCLES:
+        return Calibration(statistics.median(troughs), statistics.median(swings), len(troughs), buy_slack)
+    level = next((s.tgp for s in reversed(stats) if s.tgp is not None), None)
+    level = level if level is not None else (stats[-1].median if stats else 0.0)
+    return Calibration(FALLBACK_TROUGH_PCT * level, FALLBACK_SWING_PCT * level, 0, buy_slack)
+
+
+@dataclass
 class CycleStatus:
     phase: str                    # hike | low | falling | unclear | unknown
+    reason: str = ""              # for unclear: volatile | suspended; for unknown: no-data | no-trend
     latest: DayStat | None = None
     margin_trend: float | None = None   # c/L per day over recent days (negative = falling)
     last_hike: date | None = None
     days_since_hike: int | None = None
+    days_without_hike: int | None = None  # observed stretch with no hike, may predate a gap
     cycle_lengths: list[int] = field(default_factory=list)
     typical_length: int | None = None
     est_low_in_days: int | None = None
     hike_share: float = 0.0
-    buy_margin: float = 10.0
+    calibration: Calibration | None = None
+    wholesale_range: float | None = None  # 14-day TGP range, c/L
+
+    @property
+    def buy_threshold(self) -> float | None:
+        return self.calibration.buy_threshold if self.calibration else None
+
+    @property
+    def tgp_stale(self) -> bool:
+        s = self.latest
+        return bool(s and s.tgp_day and (s.day - s.tgp_day).days > TGP_STALE_DAYS)
 
     @property
     def emoji(self) -> str:
@@ -178,6 +251,8 @@ class CycleStatus:
 
     @property
     def headline(self) -> str:
+        if self.phase == "unknown" and self.reason == "no-trend":
+            return "Still learning the current trend"
         return {
             "hike": "Prices are going up — fill up now",
             "low": "Near the bottom of the cycle — good time to buy",
@@ -191,7 +266,12 @@ class CycleStatus:
         if s is None:
             return "Price history is still being collected."
         m = s.margin
-        mtxt = f"{m:+.1f}¢ over wholesale" if m is not None else "wholesale price unavailable"
+        if m is None:
+            mtxt = "wholesale price unavailable"
+        else:
+            mtxt = f"{m:+.1f}¢ over wholesale"
+            if self.tgp_stale:
+                mtxt += f" as of {s.tgp_day:%d %b}"
         if self.phase == "hike":
             pct = f"{self.hike_share:.0%} of stations jumped in the last 24h. " if self.hike_share else ""
             return (
@@ -212,9 +292,18 @@ class CycleStatus:
             )
             return f"Median {s.median:.1f}¢ ({mtxt}).{rate}{when} Top up only what you need."
         if self.phase == "unclear":
+            if self.reason == "volatile":
+                why = (
+                    f"Wholesale has moved {self.wholesale_range:.0f}¢ in the last two weeks, "
+                    f"so the usual cycle signals aren't reliable."
+                )
+            else:
+                why = f"No restoration seen for {self.days_without_hike}+ days — prices are tracking wholesale."
+            return f"{why} Median {s.median:.1f}¢ ({mtxt}); buy as needed."
+        if self.reason == "no-trend":
             return (
-                f"No restoration for {self.days_since_hike} days — prices are tracking wholesale. "
-                f"Median {s.median:.1f}¢ ({mtxt}); buy as needed."
+                f"Median {s.median:.1f}¢ ({mtxt}). Need a few more days of live prices "
+                f"to tell whether prices are still falling."
             )
         return "Price history is still being collected."
 
@@ -237,11 +326,16 @@ def cycle_status(
     today: date,
     *,
     hike_share: float = 0.0,
-    buy_margin: float = 10.0,
+    buy_slack: float | None = None,
     early_warning_share: float = 0.10,
+    tgp_history: dict[date, float] | None = None,
 ) -> CycleStatus:
-    """Classify where we are in the cycle as of `today`."""
-    st = CycleStatus(phase="unknown", hike_share=hike_share, buy_margin=buy_margin)
+    """Classify where we are in the cycle as of `today`.
+
+    tgp_history: raw wholesale series. Used for volatility so that a gap in
+    retail data doesn't hide what wholesale did; falls back to `stats`.
+    """
+    st = CycleStatus(phase="unknown", reason="no-data", hike_share=hike_share)
     if not stats or (today - stats[-1].day).days > 2:
         return st
     latest = stats[-1]
@@ -249,41 +343,64 @@ def cycle_status(
 
     hikes = find_hikes(stats)
     hike_days = [stats[i].day for i in hikes]
+    st.calibration = cal = calibrate(stats, hikes, buy_slack=buy_slack)
     st.cycle_lengths = [(b - a).days for a, b in zip(hike_days, hike_days[1:])]
-    recent = [n for n in st.cycle_lengths[-6:] if 20 <= n <= 70]
+    recent = [n for n in st.cycle_lengths[-CALIBRATION_CYCLES:] if 20 <= n <= 70]
     if recent:
         st.typical_length = round(statistics.median(recent))
+
     if hike_days:
-        # If collection has a hole since the last restoration we may have
-        # missed later ones, so "days since" would be fiction.
+        # Days without a restoration that we actually observed. If collection
+        # has a hole since the last hike we may have missed later ones, so the
+        # stretch ends at the gap and "days since" is unknown.
         after = [s.day for s in stats if s.day >= hike_days[-1]]
-        if all((b - a).days <= 3 for a, b in zip(after, after[1:])):
+        gap = next((a for a, b in zip(after, after[1:]) if (b - a).days > 3), None)
+        if gap is None:
             st.last_hike = hike_days[-1]
             st.days_since_hike = (today - st.last_hike).days
+            st.days_without_hike = st.days_since_hike
+        else:
+            st.days_without_hike = (gap - hike_days[-1]).days
 
+    if tgp_history:
+        tgps = [v for d, v in tgp_history.items() if 0 <= (latest.day - d).days <= VOLATILITY_WINDOW_DAYS]
+    else:
+        tgps = [s.tgp for s in stats if s.tgp is not None and (latest.day - s.day).days <= VOLATILITY_WINDOW_DAYS]
+    if len(tgps) >= 3:
+        st.wholesale_range = round(max(tgps) - min(tgps), 1)
+
+    # Trend needs at least 3 daily points spanning 2+ days in the last 4 days.
     window = [(s.day, _value(s)) for s in stats if (latest.day - s.day).days <= 4]
-    st.margin_trend = _slope(window)
+    if len(window) >= 3 and (window[-1][0] - window[0][0]).days >= 2:
+        st.margin_trend = _slope(window)
     falling = st.margin_trend is not None and st.margin_trend <= -0.5
     margin = latest.margin
+    buy = cal.buy_threshold
+
+    volatile = st.wholesale_range is not None and st.wholesale_range > VOLATILITY_RATIO * cal.swing
+    suspended = (
+        st.typical_length is not None
+        and st.days_without_hike is not None
+        and st.days_without_hike > SUSPENDED_FACTOR * st.typical_length
+    )
 
     if hike_share >= early_warning_share or (
         st.days_since_hike is not None and st.days_since_hike <= 2
     ):
         st.phase = "hike"
-    elif margin is not None and margin <= buy_margin and not falling:
+    elif volatile:
+        st.phase, st.reason = "unclear", "volatile"
+    elif suspended:
+        st.phase, st.reason = "unclear", "suspended"
+    elif st.margin_trend is None:
+        st.phase, st.reason = "unknown", "no-trend"
+    elif margin is not None and margin <= buy and not falling:
         st.phase = "low"
-    elif (
-        st.days_since_hike is not None
-        and st.typical_length
-        and st.days_since_hike > 1.6 * st.typical_length
-        and (margin is None or margin > buy_margin)
-    ):
-        st.phase = "unclear"
     else:
         st.phase = "falling"
         estimates = []
-        if margin is not None and falling and margin > buy_margin:
-            estimates.append((margin - buy_margin) / -st.margin_trend)
+        if margin is not None and falling and margin > buy:
+            estimates.append((margin - buy) / -st.margin_trend)
         if st.typical_length and st.days_since_hike is not None:
             remaining = st.typical_length - st.days_since_hike - 3
             if remaining > 0:

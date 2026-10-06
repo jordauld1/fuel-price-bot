@@ -62,13 +62,13 @@ def test_find_hikes_ignores_jump_across_gap():
 
 def test_status_low_near_trough():
     stats = synthetic_cycle(n_cycles=4, length=40)
-    st = analysis.cycle_status(stats, stats[-1].day, buy_margin=10)
+    st = analysis.cycle_status(stats, stats[-1].day)
     # Still sliding at ~1.15c/day at the end, so it's "falling" until it flattens
     assert st.phase == "falling"
     flat = stats + [
         DayStat(stats[-1].day + timedelta(days=k), 165.0, 158.0, 400, 160.0) for k in range(1, 5)
     ]
-    st = analysis.cycle_status(flat, flat[-1].day, buy_margin=10)
+    st = analysis.cycle_status(flat, flat[-1].day)
     assert st.phase == "low"
     assert st.typical_length == 40
 
@@ -82,7 +82,7 @@ def test_status_hike_right_after_restoration():
 
 def test_status_falling_estimates_days_to_low():
     stats = synthetic_cycle(n_cycles=3, length=40)[:100]  # 20 days into cycle 3
-    st = analysis.cycle_status(stats, stats[-1].day, buy_margin=10)
+    st = analysis.cycle_status(stats, stats[-1].day)
     assert st.phase == "falling"
     assert st.est_low_in_days and 10 <= st.est_low_in_days <= 20
 
@@ -98,7 +98,75 @@ def test_gap_after_last_hike_hides_days_since():
     later = DayStat(stats[-1].day + timedelta(days=30), 230.0, 220.0, 400, 225.0)
     st = analysis.cycle_status(stats + [later], later.day)
     assert st.last_hike is None and st.days_since_hike is None
-    assert st.phase == "low"
+    # One live day after a gap: low margin alone must not trigger a buy call
+    assert (st.phase, st.reason) == ("unknown", "no-trend")
+
+
+def test_no_trend_is_not_treated_as_flat():
+    stats = synthetic_cycle(n_cycles=4, length=40)
+    # Only two recent points: margin is low but trend can't be measured
+    tail = [DayStat(stats[-1].day + timedelta(days=10), 164.0, 158.0, 400, 160.0)]
+    st = analysis.cycle_status(stats + tail, tail[-1].day)
+    assert st.phase == "unknown" and st.margin_trend is None
+
+
+def test_buy_threshold_calibrated_from_cycles():
+    stats = synthetic_cycle(n_cycles=5, length=40, trough=5.0, peak=50.0)
+    cal = analysis.calibrate(stats, analysis.find_hikes(stats))
+    assert cal.cycles == 3  # complete cycles between the 4 detected hikes
+    assert cal.trough == 5.0 and cal.swing == 45.0
+    assert cal.buy_threshold == round(5.0 + analysis.BUY_SLACK * 45.0, 1)
+
+
+def test_thresholds_scale_with_price_level():
+    """Same cycle shape at double the price level gives the same verdicts."""
+    a = synthetic_cycle(n_cycles=4, length=40, trough=5, peak=50, tgp=160)
+    b = synthetic_cycle(n_cycles=4, length=40, trough=10, peak=100, tgp=320)
+    assert analysis.find_hikes(a) == analysis.find_hikes(b)
+    ca = analysis.calibrate(a, analysis.find_hikes(a))
+    cb = analysis.calibrate(b, analysis.find_hikes(b))
+    assert cb.buy_threshold == 2 * ca.buy_threshold
+
+
+def test_calibration_falls_back_to_share_of_wholesale():
+    stats = synthetic_cycle(n_cycles=1, length=40, tgp=200.0)
+    cal = analysis.calibrate(stats, analysis.find_hikes(stats))
+    assert cal.cycles == 0
+    assert cal.trough == analysis.FALLBACK_TROUGH_PCT * 200.0
+
+
+def test_volatile_wholesale_is_unclear():
+    stats = synthetic_cycle(n_cycles=4, length=40)
+    last = stats[-1].day
+    tgp = {last - timedelta(days=k): 160.0 + 2.0 * (14 - k) for k in range(15)}  # +28c in 2 weeks
+    st = analysis.cycle_status(stats, last, tgp_history=tgp)
+    assert (st.phase, st.reason) == ("unclear", "volatile")
+
+
+def test_normal_wholesale_noise_is_not_volatile():
+    stats = synthetic_cycle(n_cycles=4, length=40)
+    last = stats[-1].day
+    tgp = {last - timedelta(days=k): 160.0 + (3.0 if k % 2 else 0.0) for k in range(15)}
+    st = analysis.cycle_status(stats, last, tgp_history=tgp)
+    assert st.phase != "unclear"
+
+
+def test_long_stretch_without_hike_is_suspended_even_across_gap():
+    stats = synthetic_cycle(n_cycles=4, length=40)
+    # 80 more observed days with no restoration, then a gap, then today
+    quiet = [DayStat(stats[-1].day + timedelta(days=k), 166.0, 160.0, 400, 160.0) for k in range(1, 81)]
+    today = quiet[-1].day + timedelta(days=30)
+    live = [DayStat(today - timedelta(days=k), 166.0, 160.0, 400, 160.0) for k in (2, 1, 0)]
+    st = analysis.cycle_status(stats + quiet + live, today)
+    assert (st.phase, st.reason) == ("unclear", "suspended")
+    assert st.days_without_hike >= 80
+
+
+def test_stale_wholesale_is_flagged():
+    stats = synthetic_cycle(n_cycles=4, length=40)
+    analysis.attach_tgp(stats[-1:], {stats[-1].day - timedelta(days=6): 160.0})
+    st = analysis.cycle_status(stats, stats[-1].day)
+    assert st.tgp_stale and "as of" in st.advice()
 
 
 def test_hike_in_progress_counts_jumped_stations():
