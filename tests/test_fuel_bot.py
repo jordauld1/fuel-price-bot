@@ -497,3 +497,63 @@ def test_unknown_option_is_answered_privately(names, command, options, see):
     asyncio.run(fuel_bot.on_command_error(interaction, caught.value))
     (text,), kwargs = interaction.response.send_message.call_args
     assert "Atlantis" in text and see in text and kwargs == {"ephemeral": True}
+
+
+@pytest.fixture
+def api(monkeypatch):
+    """A fuel API that numbers its answers, an empty cache, and a clock to move."""
+    api = SimpleNamespace(calls=[], now=1000.0, error=None)
+
+    async def api_get(path, params):
+        api.calls.append((path, params["geoRegionId"]))
+        await asyncio.sleep(0)  # lets simultaneous callers overlap, as real requests do
+        if api.error:
+            raise api.error
+        return {"S": [station(1)], "SitePrices": [price(1, 100 + len(api.calls))]}
+
+    monkeypatch.setattr(fuel_bot, "api_get", api_get)
+    monkeypatch.setattr(fuel_bot, "monotonic", lambda: api.now)
+    monkeypatch.setattr(fuel_bot, "_price_cache", {})
+    monkeypatch.setattr(fuel_bot, "_price_fetches", {})
+    return api
+
+
+def test_prices_are_cached_for_five_minutes_per_region(api):
+    first = asyncio.run(fuel_bot.fetch_prices(2, 1))
+    api.now += 299
+    assert asyncio.run(fuel_bot.fetch_prices(2, 1)) == first and len(api.calls) == 2  # sites and prices
+    asyncio.run(fuel_bot.fetch_prices(2, 8))
+    assert len(api.calls) == 4
+    api.now += 1
+    assert asyncio.run(fuel_bot.fetch_prices(2, 1)) != first and len(api.calls) == 6
+
+
+def test_snapshots_skip_the_cache_and_refill_it(api, monkeypatch):
+    monkeypatch.setattr(fuel_bot, "maybe_send_cycle_alert", AsyncMock())
+    first = asyncio.run(fuel_bot.fetch_prices(fuel_bot.DEFAULT_REGION_LEVEL, fuel_bot.DEFAULT_REGION_ID))
+    asyncio.run(fuel_bot.snapshot_loop())
+    assert len(api.calls) == 4
+    cached = asyncio.run(fuel_bot.fetch_prices(fuel_bot.DEFAULT_REGION_LEVEL, fuel_bot.DEFAULT_REGION_ID))
+    assert cached != first and len(api.calls) == 4
+
+
+def test_simultaneous_calls_share_one_fetch(api):
+    async def calls():
+        impatient = asyncio.create_task(fuel_bot.fetch_prices(2, 1))
+        others = [asyncio.create_task(fuel_bot.fetch_prices(2, 1, fresh=f)) for f in (False, True)]
+        await asyncio.sleep(0)
+        impatient.cancel()
+        return await asyncio.gather(*others)
+
+    a, b = asyncio.run(calls())
+    assert a == b and len(api.calls) == 2
+
+
+def test_failed_fetch_is_not_cached(api):
+    async def both():
+        return await asyncio.gather(*(fuel_bot.fetch_prices(2, 1) for _ in range(2)), return_exceptions=True)
+
+    api.error = aiohttp.ClientError("down")
+    assert asyncio.run(both()) == [api.error, api.error] and len(api.calls) == 1
+    api.error = None
+    assert asyncio.run(fuel_bot.fetch_prices(2, 1))[0] == [station(1)]

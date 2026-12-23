@@ -18,6 +18,7 @@ import math
 import os
 import logging
 from datetime import date, datetime, time, timezone, timedelta
+from time import monotonic
 
 import aiohttp
 import discord
@@ -237,19 +238,38 @@ async def reference_loop():
     reference_loop.change_interval(minutes=_reference_pace.next_wait(ok))
 
 
+PRICE_CACHE_SECONDS = 5 * 60
+# Both keyed by (region level, region id).
+_price_cache: dict[tuple[int, int], tuple[float, tuple[list[dict], list[dict]]]] = {}
+_price_fetches: dict[tuple[int, int], asyncio.Task] = {}
+
+
 async def fetch_prices(
-    region_level: int, region_id: int
+    region_level: int, region_id: int, *, fresh: bool = False
 ) -> tuple[list[dict], list[dict]]:
-    """Fetch site details and prices for a region."""
-    sites_data = await api_get(
-        "/Subscriber/GetFullSiteDetails",
-        {"geoRegionLevel": str(region_level), "geoRegionId": str(region_id)},
-    )
-    prices_data = await api_get(
-        "/Price/GetSitesPrices",
-        {"geoRegionLevel": str(region_level), "geoRegionId": str(region_id)},
-    )
-    return sites_data.get("S", []), prices_data.get("SitePrices", [])
+    """Site details and prices for a region, up to 5 minutes old unless `fresh`.
+    The lists are shared between callers, so don't change them."""
+    region = (region_level, region_id)
+    if not fresh and region in _price_cache:
+        fetched, result = _price_cache[region]
+        if monotonic() - fetched < PRICE_CACHE_SECONDS:
+            return result
+    if region not in _price_fetches:
+        _price_fetches[region] = asyncio.create_task(_fetch_prices(region))
+    # Shielded, so one caller giving up doesn't cancel it for the others.
+    return await asyncio.shield(_price_fetches[region])
+
+
+async def _fetch_prices(region: tuple[int, int]) -> tuple[list[dict], list[dict]]:
+    params = {"geoRegionLevel": str(region[0]), "geoRegionId": str(region[1])}
+    try:
+        sites_data = await api_get("/Subscriber/GetFullSiteDetails", params)
+        prices_data = await api_get("/Price/GetSitesPrices", params)
+        result = sites_data.get("S", []), prices_data.get("SitePrices", [])
+        _price_cache[region] = (monotonic(), result)
+        return result
+    finally:
+        del _price_fetches[region]
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +680,7 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
 @tasks.loop(minutes=SNAPSHOT_MINUTES)
 async def snapshot_loop():
     try:
-        sites, prices = await fetch_prices(DEFAULT_REGION_LEVEL, DEFAULT_REGION_ID)
+        sites, prices = await fetch_prices(DEFAULT_REGION_LEVEL, DEFAULT_REGION_ID, fresh=True)
         added = await record_snapshot(sites, prices)
         log.info("Snapshot: %d prices, %d new changes", len(prices), added)
         await maybe_send_cycle_alert(sites, prices)
@@ -796,6 +816,7 @@ async def _before_daily_alert():
 # ---------------------------------------------------------------------------
 # Limits and errors shared by the commands
 # ---------------------------------------------------------------------------
+
 
 def user_cooldown():
     """For commands that fetch from the fuel API or draw charts. A function, so
