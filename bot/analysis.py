@@ -309,9 +309,7 @@ class CycleStatus:
         if m is None:
             mtxt = "wholesale price unavailable"
         else:
-            mtxt = f"{m:+.1f}¢ over wholesale"
-            if self.phase == "unclear":  # when the median can be well below it
-                mtxt = f"{abs(m):.1f}¢ {'over' if m >= 0 else 'under'} wholesale"
+            mtxt = f"{abs(m):.1f}¢ {'over' if m >= 0 else 'under'} wholesale"
             if self.tgp_stale:
                 mtxt += f" as of {s.tgp_day:%d %b}"
         if self.phase == "hike":
@@ -323,12 +321,13 @@ class CycleStatus:
         if self.phase == "low":
             if self.typical_length and (self.days_since_hike or 0) > self.typical_length:
                 expect = (
-                    f"A restoration is overdue: a typical cycle is ~{self.typical_length} days "
+                    f"A price hike is overdue: a typical cycle is ~{self.typical_length} days "
                     f"and this is day {self.days_since_hike}."
                 )
             else:
-                expect = "A restoration usually follows within days."
-            return f"Median {s.median:.1f}¢ is only {mtxt}, around where past cycles bottomed. {expect}"
+                expect = "A price hike usually follows within days."
+            only = "only " if m >= 0 else ""
+            return f"Median {s.median:.1f}¢ is {only}{mtxt}, around where past cycles bottomed. {expect}"
         if self.phase == "falling":
             when = f" Likely low in ~{self.est_low_in_days} days." if self.est_low_in_days else ""
             rate = (

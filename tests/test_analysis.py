@@ -267,6 +267,17 @@ def test_median_can_be_under_wholesale():
     assert "The median is 152.3¢ (7.7¢ under wholesale)" in analysis.cycle_status(stats, stats[-1].day).advice()
 
 
+@pytest.mark.parametrize("phase, reason", [
+    ("hike", ""), ("low", ""), ("falling", ""), ("unclear", "suspended"), ("unclear", "volatile"),
+    ("unknown", "no-trend"),
+])
+def test_margin_reads_well_on_both_sides_of_wholesale(phase, reason):
+    st = CycleStatus(phase, reason, days_without_hike=126, wholesale_range=20.0, wholesale_change=18.0)
+    for tgp, text in ((187.3, "5.6¢ over wholesale"), (192.9, "0.0¢ over wholesale"), (201.9, "9.0¢ under wholesale")):
+        st.latest = DayStat(START, 192.9, 184.9, 400, tgp, START)
+        assert text in st.advice() and "-9.0" not in st.advice() and "only 9.0" not in st.advice()
+
+
 def test_advice_is_short_in_every_phase():
     stale = START - timedelta(days=6)
     cases = [

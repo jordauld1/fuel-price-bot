@@ -191,6 +191,23 @@ def test_daily_post_and_fuel_cycle_mention_an_early_sign(monkeypatch, early):
         assert ("🟠 7% of stations have jumped" in text) == early
 
 
+def test_last_price_hike_is_shown_in_plain_words(monkeypatch):
+    status = CycleStatus(
+        "low", latest=DayStat(NOW.date(), 192.0, 185.0, 400, 187.5),
+        last_hike=NOW.date() - timedelta(days=41), days_since_hike=41, typical_length=40,
+    )
+    daily = fuel_bot.cycle_field_text(status)
+    assert daily.endswith("-# Day 41 since the last price hike · typical cycle ~40 days")
+    monkeypatch.setattr(fuel_bot, "build_cycle", lambda fuel_id, chart_days: (status, None))
+    monkeypatch.setattr(status, "calibration", fuel_bot.analysis.Calibration(5.0, 45.0, 6))
+    interaction = fake_interaction()
+    asyncio.run(fuel_bot.fuel_cycle_command.callback(interaction))
+    embed = interaction.followup.send.call_args.kwargs["embed"]
+    assert ("Last price hike", "28 Aug (41 days ago)") in [(f.name, f.value) for f in embed.fields]
+    assert "A price hike is overdue" in embed.description
+    assert "restoration" not in (daily + str(embed.to_dict())).lower()
+
+
 @pytest.mark.parametrize("reason, outlook, early", [("suspended", "easing", False), ("suspended", None, True)])
 def test_longest_daily_cycle_texts_fit_a_discord_field(reason, outlook, early):
     latest = DayStat(NOW.date(), 292.9, 284.5, 400, 287.3, NOW.date() - timedelta(days=6))

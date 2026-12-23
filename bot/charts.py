@@ -96,7 +96,7 @@ def render(
         t.set_color(TEXT)
     notes = []
     if hike_days:
-        notes.append("Vertical lines = price restorations")
+        notes.append("Vertical lines = price hikes")
     if any((b.day - a.day).days > 2 for a, b in zip(stats, stats[1:])):
         notes.append("Gaps = no data yet (QLD open data is published ~1 month behind)")
     if notes:

@@ -580,7 +580,7 @@ def build_cycle(fuel_id: int, chart_days: int = 0):
 def cycle_field_text(st: analysis.CycleStatus) -> str:
     text = f"**{st.emoji} {st.headline}**\n{st.advice()}\n{st.early_note}".rstrip()
     if st.days_since_hike is not None and st.typical_length and st.phase != "unclear":
-        text += f"\n-# Day {st.days_since_hike} since last restoration · typical cycle ~{st.typical_length} days"
+        text += f"\n-# Day {st.days_since_hike} since the last price hike · typical cycle ~{st.typical_length} days"
     return text
 
 
@@ -1125,7 +1125,7 @@ async def fuel_cycle_command(
                 )
         if st.last_hike:
             embed.add_field(
-                name="Last restoration",
+                name="Last price hike",
                 value=f"{st.last_hike:%d %b} ({st.days_since_hike} days ago)",
                 inline=True,
             )
