@@ -65,9 +65,11 @@ No threshold is a fixed number of cents, because that would go out of date as pr
 
 - **Typical low** and **typical swing**: the lowest margin in a cycle, and the drop from its highest to its lowest margin. At the end of 2025 they were about 5¢ and 44¢.
 - **Buy zone**: the typical low plus 12% of the typical swing. At the end of 2025 that was up to 10¢ over wholesale.
-- **Price hike**: the margin rises by at least 6% of the wholesale price within 3 days.
+- **Price hike**: within 3 days, the median price and the margin both rise by at least 6% of the wholesale price. The margin alone isn't enough, because it also jumps when wholesale drops.
 - **Unsettled wholesale**: over 14 days, wholesale moves by more than a third of the typical swing.
 - **No recent hike**: nothing for more than 1.6 times the typical cycle length.
+
+With fewer than three recent cycles to learn from, as at the end of 2026, the bot takes 2% of the wholesale price as the typical low and 28% as the typical swing.
 
 The first phase in this table that fits is the one the bot reports:
 
@@ -101,18 +103,18 @@ The bot's own rules were replayed on Brisbane unleaded, using only the wholesale
 **Can it tell when there is no cycle?**
 
 - May 2025 to February 2026, a normal market: 0 of 304 days were called "no regular cycle".
-- March to August 2026, a disrupted market: 117 of 184 days were.
-- 1 September to 23 December 2026: every day was. The last real hike was on 16 May 2026.
+- March to August 2026, a disrupted market: 141 of 184 days were.
+- 1 September to 23 December 2026: every day was. The last hike was on 16 May 2026.
 
 **Were the alerts right?** From 20 May 2025 to 23 December 2026, checking every half hour:
 
 | Alert | Posted | What happened next |
 |-------|--------|--------------------|
-| 🟢 Low | 10 | 8 were followed by a price hike 2–13 days later. The two after the last hike weren't. After the one on 14 June 2026, the median fell another 16¢ in about two weeks, so it was too early. After the one on 15 July, it climbed 19¢ in ten days along with wholesale, with no sudden jump. |
+| 🟢 Low | 8 | 7 were followed by a price hike 2–13 days later. The one on 14 June 2026 was too early: the median fell another 16¢ in about two weeks. The last hike, a small one of 14¢ on 16 May 2026, had no low alert before it, because the bot saw no regular cycle then. |
 | 🟠 Early sign | 11 | 8 came 5–9 days before a price hike. After the other 3, the median rose 11–20¢ within 10 days. |
-| 🚨 Hike | 10 | 8 were real price hikes, and none was missed. The one on 31 March 2026 was wrong: wholesale had dropped, which looks the same in the margin, and the median fell 26¢ the next day. After the one on 1 July 2026, the median rose 12¢ in ten days, but without a sudden jump. |
+| 🚨 Hike | 9 | 8 were price hikes, and none was missed. After the one on 1 July 2026, the median rose 12¢ in ten days, but without a sudden jump. |
 
-**Which way will prices go with no cycle?** In 2026 the bot's hint was right 9 times out of 11, comparing the median 14 days later. That's a small sample.
+**Which way will prices go with no cycle?** In 2026 the bot's hint was right 10 times out of 12, comparing the median 14 days later. That's a small sample.
 
 These are rules of thumb, not forecasts. They can't tell where wholesale goes next.
 
