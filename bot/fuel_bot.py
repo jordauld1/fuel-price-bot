@@ -391,8 +391,10 @@ def build_cycle(fuel_id: int, chart_days: int = 0):
     now = datetime.now(AEST).replace(tzinfo=None)
     active_since = (now - timedelta(days=analysis.STALE_DAYS)).strftime("%Y-%m-%d %H:%M")
     share = 0.0
-    # The 24h comparison is only meaningful if we were observing yesterday.
-    if (now.date() - timedelta(days=1)) in store.covered_days(now.date() - timedelta(days=1)):
+    # The 24h comparison is only meaningful if we've been watching for all of it.
+    # After a gap, the price "24h ago" is the last one seen, maybe weeks old.
+    since = store.observing_since()
+    if since is not None and now - since >= timedelta(hours=24):
         share, _ = analysis.hike_in_progress([c for c in changes if c[1] >= active_since], now)
     status = analysis.cycle_status(stats, now.date(), hike_share=share, tgp_history=tgp)
     chart = None
@@ -438,7 +440,9 @@ async def record_snapshot(sites: list[dict], prices: list[dict]):
     await asyncio.to_thread(store.upsert_sites, site_rows)
     added = await asyncio.to_thread(store.add_changes, change_rows, "api")
     if prices:
-        await asyncio.to_thread(store.mark_coverage, [datetime.now(AEST).date()], "api")
+        now = datetime.now(AEST).replace(tzinfo=None)
+        await asyncio.to_thread(store.mark_coverage, [now.date()], "api")
+        await asyncio.to_thread(store.note_snapshot, now)
     return added
 
 

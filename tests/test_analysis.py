@@ -1,13 +1,9 @@
 """Tests for the price-cycle analysis (no network, no Discord)."""
 
-import os
-import sys
 from datetime import date, datetime, timedelta
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bot"))
-
-import analysis  # noqa: E402
-from analysis import DayStat  # noqa: E402
+import analysis
+from analysis import DayStat
 
 START = date(2025, 1, 1)
 

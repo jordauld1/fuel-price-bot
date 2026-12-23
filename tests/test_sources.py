@@ -2,17 +2,15 @@
 
 import asyncio
 import io
-import os
-import sys
 from datetime import date, datetime
 
 import openpyxl
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bot"))
+import sources
+import store
 
-import sources  # noqa: E402
-import store  # noqa: E402
+pytestmark = pytest.mark.usefixtures("db")
 
 DAYS = ["2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23"]
 ULP = [187.5, 187.3, 187.5, 188.1, 189.5]
@@ -100,12 +98,6 @@ HISTORY = {
     SHEET_URL: spreadsheet([("2026-12-16", 187.6), ("2026-12-18", 150.0)]),
 }
 DAILY = {sources.AIP_DAILY_PAGE: DAILY_PAGE}
-
-
-@pytest.fixture(autouse=True)
-def db(tmp_path, monkeypatch):
-    monkeypatch.setattr(store, "DB_PATH", str(tmp_path / "fuel.db"))
-    store.init()
 
 
 def refresh(session):

@@ -14,9 +14,15 @@ up as a gap in the chart instead of a flat line of stale prices.
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 DB_PATH = os.environ.get("FUEL_DB_PATH", "/app/data/fuel.db")
+TS_FORMAT = "%Y-%m-%d %H:%M"
+
+# A longer break between snapshots starts a new observing run. Each snapshot has
+# every station's current price and when it changed, so a shorter break only
+# loses the changes in between.
+MAX_SNAPSHOT_GAP = timedelta(hours=12)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sites (
@@ -96,7 +102,7 @@ def load_changes(fuel_id: int, since: datetime) -> list[tuple[int, str, float]]:
         return c.execute(
             "SELECT site_id, ts, cents FROM price_changes "
             "WHERE fuel_id=? AND ts>=? ORDER BY site_id, ts",
-            (fuel_id, since.strftime("%Y-%m-%d %H:%M")),
+            (fuel_id, since.strftime(TS_FORMAT)),
         ).fetchall()
 
 
@@ -114,6 +120,21 @@ def covered_days(since: date) -> set[date]:
             date.fromisoformat(r[0])
             for r in c.execute("SELECT day FROM coverage WHERE day>=?", (since.isoformat(),))
         }
+
+
+def note_snapshot(now: datetime):
+    """Record that a live snapshot was stored at `now` (Brisbane local)."""
+    stamp = now.strftime(TS_FORMAT)
+    last = kv_get("last_snapshot")
+    if last is None or now - datetime.strptime(last, TS_FORMAT) > MAX_SNAPSHOT_GAP:
+        kv_set("observing_since", stamp)
+    kv_set("last_snapshot", stamp)
+
+
+def observing_since() -> datetime | None:
+    """Start of the current unbroken run of live snapshots, Brisbane local."""
+    since = kv_get("observing_since")
+    return datetime.strptime(since, TS_FORMAT) if since else None
 
 
 # --- wholesale (terminal gate) prices ---------------------------------------
