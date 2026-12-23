@@ -252,3 +252,31 @@ def test_on_ready_syncs_again_after_a_failed_sync(ready):
     for _ in range(3):
         ready.run()
     assert ready.sync.await_count == 2
+
+
+@pytest.mark.parametrize("broken", [None, "sites", "wholesale", "open data"])
+def test_sync_reports_whether_everything_worked(monkeypatch, broken):
+    def part(name, result=None):
+        return AsyncMock(side_effect=RuntimeError("down") if name == broken else None, return_value=result)
+
+    parts = [part("sites", {"S": []}), part("wholesale"), part("open data")]
+    monkeypatch.setattr(fuel_bot, "api_get", parts[0])
+    monkeypatch.setattr(fuel_bot.sources, "refresh_tgp", parts[1])
+    monkeypatch.setattr(fuel_bot.sources, "ingest_open_data", parts[2])
+    monkeypatch.setattr(fuel_bot, "get_public_session", AsyncMock())
+    assert asyncio.run(fuel_bot.sync_reference_history()) is (broken is None)
+    assert all(p.await_count == 1 for p in parts)  # one failing doesn't stop the others
+
+
+def test_failed_sync_is_retried_soon_then_less_often(monkeypatch):
+    snapshots = FakeLoop()
+    monkeypatch.setattr(fuel_bot, "snapshot_loop", snapshots)
+    monkeypatch.setattr(fuel_bot, "_sync_retry", fuel_bot.SYNC_RETRY_MINUTES)
+    results = [False] * 7 + [True, False]
+    monkeypatch.setattr(fuel_bot, "sync_reference_history", AsyncMock(side_effect=results))
+    waits = []
+    for _ in results:
+        asyncio.run(fuel_bot.history_sync_loop())
+        waits.append(fuel_bot.history_sync_loop.minutes)
+        assert snapshots.starts == 1  # from the first attempt on, even a failed one
+    assert waits == [30, 60, 120, 240, 480, 720, 720, 720, 30]

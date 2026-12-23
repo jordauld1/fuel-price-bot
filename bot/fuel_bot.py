@@ -484,8 +484,10 @@ async def record_snapshot(sites: list[dict], prices: list[dict]):
     return added
 
 
-async def sync_reference_history():
-    """Refresh sites and wholesale prices, and backfill any newly published open data."""
+async def sync_reference_history() -> bool:
+    """Refresh sites and wholesale prices, and backfill any newly published open data.
+    Returns whether all of it worked."""
+    ok = True
     try:
         data = await api_get(
             "/Subscriber/GetFullSiteDetails",
@@ -494,15 +496,19 @@ async def sync_reference_history():
         await record_snapshot(data.get("S", []), [])
     except Exception:
         log.exception("Site refresh failed")
+        ok = False
     session = await get_public_session()
     try:
         await sources.refresh_tgp(session, asyncio.to_thread)
     except Exception:
         log.exception("TGP refresh failed")
+        ok = False
     try:
         await sources.ingest_open_data(session, HISTORY_MONTHS, asyncio.to_thread)
     except Exception:
         log.exception("Open data backfill failed")
+        ok = False
+    return ok
 
 
 async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
@@ -557,9 +563,22 @@ async def snapshot_loop():
         log.exception("Snapshot failed")
 
 
-@tasks.loop(hours=12)
+# After a failed sync, try again soon, then less and less often: a source that
+# has gone for good shouldn't be asked every half hour forever.
+SYNC_MINUTES = 12 * 60
+SYNC_RETRY_MINUTES = 30
+_sync_retry = SYNC_RETRY_MINUTES
+
+
+@tasks.loop(minutes=SYNC_MINUTES)
 async def history_sync_loop():
-    await sync_reference_history()
+    global _sync_retry
+    if await sync_reference_history():
+        wait, _sync_retry = SYNC_MINUTES, SYNC_RETRY_MINUTES
+    else:
+        wait, _sync_retry = _sync_retry, min(_sync_retry * 2, SYNC_MINUTES)
+        log.warning("History sync incomplete, next try in %d minutes", wait)
+    history_sync_loop.change_interval(minutes=wait)
     # Start snapshotting only once history is in place, so the first cycle
     # check doesn't run against an empty database.
     if not snapshot_loop.is_running():
