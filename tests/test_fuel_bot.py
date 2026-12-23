@@ -325,3 +325,23 @@ def test_reddy_express_is_a_major_brand():
         sites, [price(1, 190), price(2, 180)], brand_ids=fuel_bot.MAJOR_BRAND_IDS
     ).values()
     assert [e["price"] for e in entries] == [190]
+
+
+@pytest.mark.parametrize("changed, note", [
+    ((NOW - timedelta(days=29)).isoformat(), ""),
+    ((NOW - timedelta(days=31)).isoformat(), " (unchanged since 7 Sep)"),
+    ("2026-09-03T20:00:00.123", " (unchanged since 4 Sep)"),  # already the 4th in Brisbane
+    ("2025-09-03T01:00:00", " (unchanged since 3 Sep 2025)"),
+    ("", ""), ("not a date", ""), (None, ""),
+])
+def test_old_prices_say_since_when(clock, changed, note):
+    best = fuel_bot.find_best_prices([station(1)], [price(1, 189.9, changed=changed)])
+    embed = fuel_bot.build_price_embed(best, region_name="Brisbane", brands_label="All", top_n=1)
+    assert embed.fields[0].value.splitlines()[0].strip() == f"**189.9 ¢/L** — Brand 5{note}"
+
+
+def test_missing_date_is_not_noted_or_stored(clock):
+    undated = {"SiteId": 1, "FuelId": 2, "Price": 1899}
+    (entries,) = fuel_bot.find_best_prices([station(1)], [undated]).values()
+    assert fuel_bot.age_note(entries[0]["changed"]) == ""
+    assert asyncio.run(fuel_bot.record_snapshot([], [undated, price(2, 189.9, changed=None), price(3, 189.9)])) == 1

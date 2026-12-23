@@ -256,6 +256,30 @@ async def fetch_prices(
 # ---------------------------------------------------------------------------
 
 
+OLD_PRICE_DAYS = 30
+
+
+def changed_at(price: dict) -> datetime | None:
+    """When a price last changed (UTC), or None if the API's date can't be read."""
+    try:
+        return datetime.fromisoformat(price["TransactionDateUtc"][:19])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def age_note(changed: datetime | None) -> str:
+    """Points out a price that hasn't moved for a while. It may well still be
+    right: the API only dates changes."""
+    if changed is None:
+        return ""
+    now = datetime.now(AEST).replace(tzinfo=None)
+    local = changed + sources.AEST_OFFSET
+    if now - local <= timedelta(days=OLD_PRICE_DAYS):
+        return ""
+    year = "" if local.year == now.year else f" {local.year}"
+    return f" (unchanged since {local.day} {local:%b}{year})"
+
+
 def find_best_prices(
     sites: list[dict],
     prices: list[dict],
@@ -304,6 +328,7 @@ def find_best_prices(
             "brand": brand_name,
             "address": site["address"],
             "fuelId": p["FuelId"],
+            "changed": changed_at(p),
         }
 
         by_fuel.setdefault(fuel_name, []).append(entry)
@@ -374,7 +399,7 @@ def build_price_embed(
         for i, e in enumerate(entries, 1):
             medal = ["🥇", "🥈", "🥉"][i - 1] if top_n > 1 and i <= 3 else ""
             lines.append(
-                f"{medal} **{e['price']:.1f} ¢/L** — {e['brand']}\n"
+                f"{medal} **{e['price']:.1f} ¢/L** — {e['brand']}{age_note(e['changed'])}\n"
                 f"  {e['station']}, {e['address']}"
             )
         embed.add_field(
@@ -495,9 +520,8 @@ async def record_snapshot(sites: list[dict], prices: list[dict]):
     ]
     change_rows = []
     for p in prices:
-        try:
-            ts = datetime.fromisoformat(p["TransactionDateUtc"][:19])
-        except (KeyError, ValueError):
+        ts = changed_at(p)
+        if ts is None:
             continue
         cents = p["Price"] / 10.0
         if sources.MIN_CENTS <= cents <= sources.MAX_CENTS:
@@ -569,7 +593,8 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
         embed.add_field(
             name=f"Cheapest {fuel_name} right now",
             value="\n".join(
-                f"**{e['price']:.1f}¢** — {e['brand']}, {e['station']}" for e in entries
+                f"**{e['price']:.1f}¢** — {e['brand']}, {e['station']}{age_note(e['changed'])}"
+                for e in entries
             ),
             inline=False,
         )
