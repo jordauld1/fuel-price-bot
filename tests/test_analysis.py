@@ -2,6 +2,8 @@
 
 from datetime import date, datetime, timedelta
 
+import pytest
+
 import analysis
 from analysis import DayStat
 
@@ -288,3 +290,41 @@ def test_hike_in_progress_counts_jumped_stations():
             changes.append((s, "2025-03-02 07:00", 215.0))
     share, n = analysis.hike_in_progress(changes, now)
     assert n == 10 and share == 0.4
+
+
+@pytest.mark.parametrize("share, phase, early", [
+    (0.0, "falling", False), (0.04, "falling", False), (0.05, "falling", True), (0.09, "falling", True),
+    (0.10, "hike", False),
+])
+def test_early_warning_is_between_5_and_10_percent(share, phase, early):
+    stats = synthetic_cycle(n_cycles=3, length=40)[:100]
+    st = analysis.cycle_status(stats, stats[-1].day, hike_share=share)
+    assert (st.phase, st.early_warning) == (phase, early)
+
+
+def test_early_warning_comes_in_every_phase_but_hike():
+    unsettled = [160.0] * 5 + [170.0, 180.0]
+    for stats, phase, reason in (
+        (flat_stretch([160.0] * 5), "low", ""),
+        (quiet_days(400), "unclear", "suspended"),
+        (flat_stretch(unsettled), "unclear", "volatile"),
+        (flat_stretch([160.0] * 5 + [None]), "unclear", "no-wholesale"),
+        (quiet_days(20) + quiet_days(1, first=START + timedelta(days=40)), "unknown", "no-trend"),
+    ):
+        st = analysis.cycle_status(stats, stats[-1].day, hike_share=0.07)
+        assert (st.phase, st.reason, st.early_warning) == (phase, reason, True)
+
+
+def test_no_early_warning_within_10_days_after_a_hike():
+    stats = synthetic_cycle(n_cycles=3, length=40)
+    hike = 80
+    early = [analysis.cycle_status(stats[:hike + n + 1], stats[hike + n].day, hike_share=0.07).early_warning
+             for n in range(13)]
+    assert early == [False] * 10 + [True] * 3
+
+
+def test_gap_after_a_hike_does_not_let_an_early_warning_through():
+    stats = synthetic_cycle(n_cycles=3, length=40)[:89]
+    del stats[82:87]  # hike on day 80, nothing on days 82-86
+    st = analysis.cycle_status(stats, stats[-1].day, hike_share=0.07)
+    assert st.days_since_hike is None and not st.early_warning

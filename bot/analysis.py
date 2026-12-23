@@ -28,6 +28,11 @@ HIKE_JUMP_PCT = 0.06
 HIKE_LOOKBACK_DAYS = 3
 # After a hike, skip this many days before looking for the next one.
 HIKE_REFRACTORY_DAYS = 10
+# This share of stations jumping in 24 hours is an early sign of a hike, which
+# takes about five days to spread from 10% to 50% of them. The alerts replayed
+# from May 2025 to Dec 2026 came up 11 times: 8 were 5-9 days before a hike, and
+# the median rose 11-20c within 10 days of the other three.
+EARLY_SHARE = 0.05
 
 # Buy zone = typical trough margin + this share of the typical cycle swing.
 BUY_SLACK = 0.12
@@ -238,6 +243,7 @@ class CycleStatus:
     typical_length: int | None = None
     est_low_in_days: int | None = None
     hike_share: float = 0.0
+    early_warning: bool = False   # a hike seems to be starting (never true in phase hike)
     calibration: Calibration | None = None
     wholesale_range: float | None = None  # 14-day TGP range, c/L
 
@@ -434,4 +440,9 @@ def cycle_status(
                 estimates.append(remaining)
         if estimates:
             st.est_low_in_days = max(1, round(min(estimates)))
+
+    # Uses the last hike in the data even if a gap follows it: days_since_hike is
+    # None then, but stations still catching up with that hike aren't a new one.
+    recent_hike = bool(hike_days) and (today - hike_days[-1]).days < HIKE_REFRACTORY_DAYS
+    st.early_warning = hike_share >= EARLY_SHARE and st.phase != "hike" and not recent_hike
     return st
