@@ -257,6 +257,7 @@ class CycleStatus:
     early_warning: bool = False   # a hike seems to be starting (never true in phase hike)
     calibration: Calibration | None = None
     wholesale_range: float | None = None  # 14-day TGP range, c/L
+    wholesale_change: float | None = None  # from the first to the last TGP in those 14 days, c/L
     outlook: str | None = None    # for unclear: easing | rising, or None if it could go either way
 
     @property
@@ -309,6 +310,8 @@ class CycleStatus:
             mtxt = "wholesale price unavailable"
         else:
             mtxt = f"{m:+.1f}¢ over wholesale"
+            if self.phase == "unclear":  # when the median can be well below it
+                mtxt = f"{abs(m):.1f}¢ {'over' if m >= 0 else 'under'} wholesale"
             if self.tgp_stale:
                 mtxt += f" as of {s.tgp_day:%d %b}"
         if self.phase == "hike":
@@ -335,27 +338,58 @@ class CycleStatus:
             )
             return f"Median {s.median:.1f}¢ ({mtxt}).{rate}{when} Top up only what you need."
         if self.phase == "unclear":
-            if self.reason == "no-wholesale":
-                return (
-                    "The wholesale price hasn't updated, so I can't tell where in the cycle prices are. "
-                    f"Median {s.median:.1f}¢; buy as needed."
-                )
-            if self.reason == "volatile":
-                why = (
-                    f"Wholesale has moved {self.wholesale_range:.0f}¢ in the last two weeks, "
-                    f"so the usual cycle signals aren't reliable."
-                )
-            else:
-                # Exact only if we've watched without a break since the last one.
-                plus = "+" if self.days_since_hike is None else ""
-                why = f"No restoration seen for {self.days_without_hike}{plus} days — prices are tracking wholesale."
-            return f"{why} Median {s.median:.1f}¢ ({mtxt}); buy as needed."
+            return self._unclear_advice(mtxt)
         if self.reason == "no-trend":
             return (
                 f"Median {s.median:.1f}¢ ({mtxt}). Need a few more days of live prices "
                 f"to tell whether prices are still falling."
             )
         return "Price history is still being collected."
+
+    def _unclear_advice(self, mtxt: str) -> str:
+        """At most four short sentences: why there's no cycle to go by, today's
+        prices, and which way they may go or that it's hard to tell."""
+        s = self.latest
+        gap = f" ({mtxt})"
+        if self.reason == "no-wholesale":
+            why = "The wholesale price hasn't updated, so I can't tell where in the cycle prices are."
+            gap = ""
+        elif self.reason == "volatile":
+            if abs(self.wholesale_change) < self.wholesale_range / 2:
+                moved = f"swung by {self.wholesale_range:.0f}¢"
+            else:
+                moved = f"{'risen' if self.wholesale_change > 0 else 'fallen'} {abs(self.wholesale_change):.0f}¢"
+            why = f"Wholesale has {moved} in the last two weeks, so the usual price cycle isn't a reliable guide."
+        else:
+            # Exact only if we've watched without a break since the last one.
+            plus = "+" if self.days_since_hike is None else ""
+            why = (
+                f"Prices haven't made their usual sudden jump for {self.days_without_hike}{plus} days; "
+                "they've mostly been following wholesale."
+            )
+        prices = (
+            f"The median is {s.median:.1f}¢{gap}, and the cheapest 10% of stations are at or below "
+            f"{s.p10:.1f}¢, {s.median - s.p10:.3g}¢ under that."
+        )
+        if self.early_warning:
+            return f"{why} {prices}"  # early_note says what to do, and it isn't waiting
+        if self.outlook == "easing":
+            call = (
+                "Pump prices are high against wholesale compared with the last three months, which has "
+                "usually been followed by a fall. If you can wait, top up only what you need."
+            )
+        elif self.outlook == "rising":
+            call = (
+                "Pump prices are low against wholesale compared with the last three months, which has "
+                "usually been followed by a rise. Filling up now is reasonable."
+            )
+        elif self.reason == "suspended":
+            call = "Buy as needed: where you buy matters more than when."
+        else:
+            # A fast wholesale move, or a normal cycle we can't see, changes
+            # prices by far more than the gap between stations.
+            call = "Buy as needed."
+        return f"{why} {prices} {call}"
 
 
 def price_outlook(stats: list[DayStat]) -> str | None:
@@ -430,11 +464,12 @@ def cycle_status(
         st.days_since_hike = st.days_without_hike
 
     if tgp_history:
-        tgps = [v for d, v in tgp_history.items() if 0 <= (latest.day - d).days <= VOLATILITY_WINDOW_DAYS]
+        tgps = [v for d, v in sorted(tgp_history.items()) if 0 <= (latest.day - d).days <= VOLATILITY_WINDOW_DAYS]
     else:
         tgps = [s.tgp for s in stats if s.tgp is not None and (latest.day - s.day).days <= VOLATILITY_WINDOW_DAYS]
     if len(tgps) >= 3:
         st.wholesale_range = round(max(tgps) - min(tgps), 1)
+        st.wholesale_change = round(tgps[-1] - tgps[0], 1)
 
     # Trend needs at least 3 daily points spanning 2+ days in the last 4 days.
     # All margins or all medians, never a mix.

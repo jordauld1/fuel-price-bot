@@ -191,6 +191,15 @@ def test_daily_post_and_fuel_cycle_mention_an_early_sign(monkeypatch, early):
         assert ("🟠 7% of stations have jumped" in text) == early
 
 
+@pytest.mark.parametrize("reason, outlook, early", [("suspended", "easing", False), ("suspended", None, True)])
+def test_longest_daily_cycle_texts_fit_a_discord_field(reason, outlook, early):
+    latest = DayStat(NOW.date(), 292.9, 284.5, 400, 287.3, NOW.date() - timedelta(days=6))
+    status = CycleStatus("unclear", reason, latest=latest, days_without_hike=399, outlook=outlook,
+                         early_warning=early, hike_share=0.09)
+    assert "as of 02 Oct" in status.advice()
+    assert len(fuel_bot.cycle_field_text(status)) < fuel_bot.FIELD_LIMIT / 2
+
+
 @pytest.fixture
 def alerts(monkeypatch):
     """Runs the alert check for a given cycle status; returns the embeds it posted."""

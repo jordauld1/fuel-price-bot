@@ -1,11 +1,12 @@
 """Tests for the price-cycle analysis (no network, no Discord)."""
 
+import re
 from datetime import date, datetime, timedelta
 
 import pytest
 
 import analysis
-from analysis import DayStat
+from analysis import CycleStatus, DayStat
 
 START = date(2025, 1, 1)
 
@@ -216,8 +217,73 @@ def test_suspended_without_two_hikes_in_the_data():
 
 
 def test_suspended_says_plus_only_when_the_count_is_not_exact():
-    for stats, text in ((quiet_since_hike(300), "for 300 days"), (quiet_days(400), "for 399+ days")):
+    for stats, text in ((quiet_since_hike(300), "jump for 300 days"), (quiet_days(400), "jump for 399+ days")):
         assert text in analysis.cycle_status(stats, stats[-1].day).advice()
+
+
+def no_cycle(reason, **status):
+    """A day with no regular cycle: median 192.9, wholesale 187.3, cheapest 10% at 184.9."""
+    tgp = None if reason == "no-wholesale" else 187.3
+    latest = DayStat(START, 192.9, 184.9, 400, tgp, status.pop("tgp_day", START))
+    defaults = {"days_without_hike": 126, "wholesale_range": 20.0, "wholesale_change": 18.0}
+    return CycleStatus("unclear", reason, latest=latest, **defaults | status)
+
+
+NO_CYCLE = [(r, o) for r in ("suspended", "volatile") for o in (None, "easing", "rising")] + [("no-wholesale", None)]
+
+
+@pytest.mark.parametrize("reason, outlook", NO_CYCLE)
+def test_no_cycle_advice(reason, outlook):
+    says = {
+        None: "Buy as needed", "easing": "top up only what you need", "rising": "Filling up now is reasonable",
+    }[outlook]
+    st = no_cycle(reason, outlook=outlook)
+    text = st.advice()
+    gap = "" if reason == "no-wholesale" else " (5.6¢ over wholesale)"
+    assert f"192.9¢{gap}, and the cheapest 10% of stations are at or below 184.9¢, 8¢ under that." in text
+    assert says in text and ("Buy as needed" in text) == (outlook is None)
+    assert ("where you buy matters more" in text) == (reason == "suspended" and outlook is None)
+    # An early sign of a hike comes with its own call, which must be the only one.
+    st.early_warning = True
+    assert says not in st.advice() and st.advice() in text
+
+
+@pytest.mark.parametrize("wholesale, text", [
+    ([160, 170, 180], "Wholesale has risen 20¢"), ([180, 170, 160], "Wholesale has fallen 20¢"),
+    ([160, 180, 170], "Wholesale has risen 10¢"), ([160, 180, 169], "Wholesale has swung by 20¢"),
+    ([170, 150, 170], "Wholesale has swung by 20¢"),
+])
+def test_volatile_says_which_way_wholesale_went(wholesale, text):
+    stats = synthetic_cycle(n_cycles=4, length=40)
+    last = stats[-1].day
+    tgp = {last - timedelta(days=7 * k): float(v) for k, v in enumerate(reversed(wholesale))}
+    st = analysis.cycle_status(stats, last, tgp_history=tgp | {last - timedelta(days=15): 300.0})
+    assert st.reason == "volatile" and text in st.advice()
+
+
+def test_median_can_be_under_wholesale():
+    stats = quiet_days(200)
+    stats[-1].median = 152.3
+    assert "The median is 152.3¢ (7.7¢ under wholesale)" in analysis.cycle_status(stats, stats[-1].day).advice()
+
+
+def test_advice_is_short_in_every_phase():
+    stale = START - timedelta(days=6)
+    cases = [
+        no_cycle(reason, outlook=outlook, early_warning=early, hike_share=0.09, tgp_day=stale)
+        for reason, outlook in NO_CYCLE for early in (False, True)
+    ]
+    for st in cases:
+        assert len(re.findall(r"[.!?](?= |$)", st.advice())) <= 4, st.advice()
+    latest = cases[0].latest
+    cases += [
+        CycleStatus(phase, reason, latest=latest, hike_share=0.12, early_warning=early, margin_trend=-1.2,
+                    typical_length=40, days_since_hike=days, est_low_in_days=12)
+        for phase, reason in (("hike", ""), ("low", ""), ("falling", ""), ("unknown", "no-trend"))
+        for early in (False, True) for days in (30, 50)
+    ]
+    for st in [*cases, CycleStatus("unknown", "no-data")]:
+        assert st.advice() and len(st.advice()) < 600 and len(st.early_note) < 200
 
 
 def test_low_says_when_a_restoration_is_overdue():
