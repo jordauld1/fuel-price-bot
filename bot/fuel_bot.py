@@ -578,7 +578,7 @@ def build_cycle(fuel_id: int, chart_days: int = 0):
 
 
 def cycle_field_text(st: analysis.CycleStatus) -> str:
-    text = f"**{st.emoji} {st.headline}**\n{st.advice()}"
+    text = f"**{st.emoji} {st.headline}**\n{st.advice()}\n{st.early_note}".rstrip()
     if st.days_since_hike is not None and st.typical_length and st.phase != "unclear":
         text += f"\n-# Day {st.days_since_hike} since last restoration · typical cycle ~{st.typical_length} days"
     return text
@@ -1097,7 +1097,7 @@ async def fuel_cycle_command(
         st, chart = await asyncio.to_thread(build_cycle, fuel_id, 120)
         embed = discord.Embed(
             title=f"{st.emoji} {st.headline}",
-            description=st.advice(),
+            description=f"{st.advice()}\n\n{st.early_note}".rstrip(),
             color={"hike": 0xD63031, "low": 0x00B894, "falling": 0xFDCB6E}.get(st.phase, 0x636E72),
             timestamp=datetime.now(AEST),
         )

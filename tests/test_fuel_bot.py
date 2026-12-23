@@ -174,6 +174,23 @@ def test_fuel_cycle_answers_before_there_is_any_history():
     assert interaction.followup.send.call_args.kwargs["embed"].title == "❔ Not enough recent data yet"
 
 
+@pytest.mark.parametrize("early", [False, True])
+def test_daily_post_and_fuel_cycle_mention_an_early_sign(monkeypatch, early):
+    status = CycleStatus(
+        "falling", latest=DayStat(NOW.date(), 192.0, 185.0, 400, 187.5), early_warning=early, hike_share=0.07
+    )
+    monkeypatch.setattr(fuel_bot, "build_cycle", lambda fuel_id, chart_days: (status, None))
+    monkeypatch.setattr(fuel_bot, "fetch_prices", AsyncMock(return_value=([], [])))
+    channel, interaction = SimpleNamespace(send=AsyncMock()), fake_interaction()
+    asyncio.run(fuel_bot.send_daily_alert(channel))
+    asyncio.run(fuel_bot.fuel_cycle_command.callback(interaction))
+    daily = channel.send.call_args.kwargs["embed"].fields[-1].value
+    command = interaction.followup.send.call_args.kwargs["embed"].description
+    for text in (daily, command):
+        assert "Top up only what you need." in text
+        assert ("🟠 7% of stations have jumped" in text) == early
+
+
 @pytest.fixture
 def alerts(monkeypatch):
     """Runs the alert check for a given cycle status; returns the embeds it posted."""

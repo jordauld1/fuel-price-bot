@@ -278,6 +278,17 @@ class CycleStatus:
             "unknown": "Not enough recent data yet",
         }[self.phase]
 
+    @property
+    def early_note(self) -> str:
+        """A line to add to the advice while a hike seems to be starting, else "".
+        It has to read well after advice to wait, which it overrules."""
+        if not self.early_warning:
+            return ""
+        return (
+            f"🟠 {self.hike_share:.0%} of stations have jumped in the last 24 hours, which is often how "
+            "a price hike starts. Filling up soon is a safer bet than waiting."
+        )
+
     def advice(self) -> str:
         s = self.latest
         if s is None:
