@@ -419,3 +419,81 @@ def test_fuel_now_replies_privately(monkeypatch, error):
     asyncio.run(fuel_bot.fuel_now_command.callback(interaction))
     assert interaction.response.defer.call_args.kwargs["ephemeral"] is True
     assert interaction.followup.send.await_count == 1
+
+
+@pytest.fixture
+def names(monkeypatch):
+    monkeypatch.setattr(fuel_bot, "ALL_BRANDS", {5: "BP", 7: "BP Connect", 113: "7-Eleven", 23: "United"})
+    monkeypatch.setattr(fuel_bot, "ALL_FUEL_TYPES", {
+        2: "Unleaded", 3: "Diesel", 14: "Premium Diesel", 5: "PULP 95/96 RON", 8: "PULP 98 RON",
+        999: "E10/Unleaded", 1000: "Diesel/Premium Diesel",
+    })
+    monkeypatch.setattr(fuel_bot, "ALL_REGIONS", [
+        {"GeoRegionId": 1, "Name": "Brisbane"}, {"GeoRegionId": 8, "Name": "Gold Coast"},
+        {"GeoRegionId": 9, "Name": "Sunshine Coast"},
+    ])
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("5", 5), (" 113 ", 113),  # a picked suggestion
+    ("bp", 5), ("BP Connect", 7),  # exact, also when it's part of another name
+    ("elev", 113), ("connect", 7),  # part of one name only
+    ("b", None), ("", None),  # part of several
+    ("Mobil", None), ("999999", None), ("-5", None), ("²", None),
+])
+def test_resolve_option(names, text, expected):
+    if expected is None:
+        with pytest.raises(fuel_bot.UnknownOption, match="/fuel-brands"):
+            fuel_bot.resolve_option("brand", text, fuel_bot.ALL_BRANDS, "/fuel-brands")
+    else:
+        found = fuel_bot.resolve_option("brand", text, fuel_bot.ALL_BRANDS, "/fuel-brands")
+        assert found == (expected, fuel_bot.ALL_BRANDS[expected])
+
+
+def test_only_ids_work_until_the_names_have_loaded():
+    assert fuel_bot.resolve_option("brand", "5", {}, "/fuel-brands") == (5, "Brand 5")
+    with pytest.raises(fuel_bot.UnknownOption):
+        fuel_bot.resolve_option("brand", "BP", {}, "/fuel-brands")
+
+
+def test_fuel_options_leave_out_composite_types(names):
+    assert fuel_bot.resolve_fuel("98") == ({8}, " • PULP 98 RON")
+    assert fuel_bot.resolve_fuel("diesel") == ({3}, " • Diesel")
+    assert fuel_bot.resolve_fuel(None) == (None, "")
+    with pytest.raises(fuel_bot.UnknownOption):
+        fuel_bot.resolve_fuel("999")
+    shown = asyncio.run(fuel_bot.fuel_type_autocomplete(None, "unleaded"))
+    assert [c.value for c in shown] == ["2"]
+
+
+@pytest.mark.parametrize("command, options", [
+    ("fuel_command", {}), ("fuel_search_command", {"brand": "7-eleven"}),
+])
+def test_commands_accept_typed_names(names, monkeypatch, command, options):
+    fetch = AsyncMock(return_value=([station(1, brand=113)], [price(1, 180, fuel=2), price(1, 190, fuel=8)]))
+    monkeypatch.setattr(fuel_bot, "fetch_prices", fetch)
+    interaction = fake_interaction()
+    callback = getattr(fuel_bot, command).callback
+    asyncio.run(callback(interaction, region="gold", fuel_type="98", **options))
+    assert fetch.call_args.args == (2, 8)
+    embed = interaction.followup.send.call_args.kwargs["embed"]
+    assert "Gold Coast" in embed.title and "PULP 98 RON" in embed.description
+    assert [f.name for f in embed.fields] == ["💎 PULP 98 RON"]
+
+
+@pytest.mark.parametrize("command, options, see", [
+    ("fuel_command", {"region": "Atlantis"}, "/fuel-regions"),
+    ("fuel_command", {"fuel_type": "Atlantis"}, "/fuel-types"),
+    ("fuel_search_command", {"brand": "BP", "region": "Atlantis"}, "/fuel-regions"),
+    ("fuel_search_command", {"brand": "Atlantis"}, "/fuel-brands"),
+    ("fuel_search_command", {"brand": "BP", "fuel_type": "Atlantis"}, "/fuel-types"),
+])
+def test_unknown_option_is_answered_privately(names, command, options, see):
+    interaction = fake_interaction()
+    interaction.response.send_message = AsyncMock()
+    with pytest.raises(fuel_bot.UnknownOption) as caught:
+        asyncio.run(getattr(fuel_bot, command).callback(interaction, **options))
+    interaction.response.defer.assert_not_awaited()  # it would make the reply public
+    asyncio.run(fuel_bot.on_command_error(interaction, caught.value))
+    (text,), kwargs = interaction.response.send_message.call_args
+    assert "Atlantis" in text and see in text and kwargs == {"ephemeral": True}

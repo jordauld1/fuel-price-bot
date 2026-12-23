@@ -428,8 +428,48 @@ def build_price_embed(
 
 
 # ---------------------------------------------------------------------------
-# Autocomplete helpers
+# Region, brand and fuel options: suggestions, and reading what was entered
 # ---------------------------------------------------------------------------
+
+
+def fuel_names() -> dict[int, str]:
+    """Fuel types to choose from, without the API's composite ones."""
+    return {fid: name for fid, name in ALL_FUEL_TYPES.items() if fid not in (999, 1000)}
+
+
+class UnknownOption(app_commands.AppCommandError):
+    """Raised before a command's first response; the message is for the user."""
+
+
+def resolve_option(kind: str, text: str, names: dict[int, str], see: str) -> tuple[int, str]:
+    """(id, name) for an option. Discord sends the id when a suggestion was
+    picked, and otherwise whatever was typed: a name or a unique part of one."""
+    wanted = text.strip().lower()
+    if wanted.isdecimal() and (int(wanted) in names or not names):  # no names: they haven't loaded yet
+        return int(wanted), names.get(int(wanted), f"{kind.capitalize()} {int(wanted)}")
+    found = [i for i, name in names.items() if name.lower() == wanted]
+    found = found or [i for i, name in names.items() if wanted in name.lower()]
+    if len(found) != 1:
+        raise UnknownOption(
+            f"I couldn't tell which {kind} “{text[:50]}” is. Pick one of the suggestions, or see {see} for the names."
+        )
+    return found[0], names[found[0]]
+
+
+def resolve_region(text: str | None) -> tuple[int, int, str]:
+    """(level, id, name) of the region to search."""
+    if text is None:
+        return DEFAULT_REGION_LEVEL, DEFAULT_REGION_ID, DEFAULT_REGION_NAME
+    names = {r["GeoRegionId"]: r["Name"] for r in ALL_REGIONS}
+    return 2, *resolve_option("region", text, names, "/fuel-regions")  # ALL_REGIONS is level 2 only
+
+
+def resolve_fuel(text: str | None) -> tuple[set[int] | None, str]:
+    """(ids to filter by, text for the embed's label); no filter if none was given."""
+    if text is None:
+        return None, ""
+    fuel_id, name = resolve_option("fuel type", text, fuel_names(), "/fuel-types")
+    return {fuel_id}, f" • {name}"
 
 
 async def region_autocomplete(
@@ -448,12 +488,10 @@ async def fuel_type_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
     current_lower = current.lower()
-    # Filter out composite types (999, 1000) from choices
-    skip_ids = {999, 1000}
     matches = [
         app_commands.Choice(name=name, value=str(fid))
-        for fid, name in sorted(ALL_FUEL_TYPES.items(), key=lambda x: x[1])
-        if current_lower in name.lower() and fid not in skip_ids
+        for fid, name in sorted(fuel_names().items(), key=lambda x: x[1])
+        if current_lower in name.lower()
     ]
     return matches[:25]
 
@@ -772,6 +810,9 @@ async def on_command_error(interaction: discord.Interaction, error: app_commands
             f"⏳ Too many requests. Try again in {math.ceil(error.retry_after)} seconds.", ephemeral=True
         )
         return
+    if isinstance(error, UnknownOption):
+        await interaction.response.send_message(str(error), ephemeral=True)
+        return
     name = interaction.command.name if interaction.command else "?"
     log.error("Error in /%s", name, exc_info=error)
 
@@ -803,30 +844,16 @@ async def fuel_command(
     brands: app_commands.Choice[str] | None = None,
     top: app_commands.Range[int, 1, 5] = 3,
 ):
+    # Before deferring, so that a reply about a bad option can be private.
+    region_level, region_id, region_name = resolve_region(region)
+    fuel_ids, fuel_label = resolve_fuel(fuel_type)
     await interaction.response.defer(thinking=True)
 
     try:
-        # Resolve region
-        region_level = DEFAULT_REGION_LEVEL
-        region_name = DEFAULT_REGION_NAME
-        if region is not None:
-            region_id = int(region)
-            match = next((r for r in ALL_REGIONS if r["GeoRegionId"] == region_id), None)
-            region_name = match["Name"] if match else f"Region {region_id}"
-        else:
-            region_id = DEFAULT_REGION_ID
-
         # Resolve brand filter
         brands_value = brands.value if brands else "major"
         brand_ids: set[int] | None = MAJOR_BRAND_IDS if brands_value == "major" else None
-        brands_label = "Major brands" if brands_value == "major" else "All brands"
-
-        # Resolve fuel type filter
-        fuel_ids: set[int] | None = None
-        if fuel_type is not None:
-            fuel_ids = {int(fuel_type)}
-            ft_name = ALL_FUEL_TYPES.get(int(fuel_type), "")
-            brands_label += f" • {ft_name}"
+        brands_label = ("Major brands" if brands_value == "major" else "All brands") + fuel_label
 
         # Fetch and process
         sites, prices = await fetch_prices(region_level, region_id)
@@ -889,35 +916,19 @@ async def fuel_search_command(
     fuel_type: str | None = None,
     top: app_commands.Range[int, 1, 10] = 5,
 ):
+    region_level, region_id, region_name = resolve_region(region)
+    brand_id, brand_name = resolve_option("brand", brand, ALL_BRANDS, "/fuel-brands")
+    fuel_ids, fuel_label = resolve_fuel(fuel_type)
     await interaction.response.defer(thinking=True)
 
     try:
-        region_level = DEFAULT_REGION_LEVEL
-        region_name = DEFAULT_REGION_NAME
-        if region is not None:
-            region_id = int(region)
-            match = next((r for r in ALL_REGIONS if r["GeoRegionId"] == region_id), None)
-            region_name = match["Name"] if match else f"Region {region_id}"
-        else:
-            region_id = DEFAULT_REGION_ID
-
-        brand_id = int(brand)
-        brand_name = ALL_BRANDS.get(brand_id, f"Brand {brand_id}")
-        brand_ids = {brand_id}
-
-        fuel_ids: set[int] | None = None
-        label = brand_name
-        if fuel_type is not None:
-            fuel_ids = {int(fuel_type)}
-            label += f" • {ALL_FUEL_TYPES.get(int(fuel_type), '')}"
-
         sites, prices = await fetch_prices(region_level, region_id)
         best = find_best_prices(
-            sites, prices, brand_ids=brand_ids, fuel_ids=fuel_ids, top_n=top
+            sites, prices, brand_ids={brand_id}, fuel_ids=fuel_ids, top_n=top
         )
 
         embed = build_price_embed(
-            best, region_name=region_name, brands_label=label, top_n=top
+            best, region_name=region_name, brands_label=brand_name + fuel_label, top_n=top
         )
         await interaction.followup.send(embed=embed)
 
@@ -965,12 +976,7 @@ async def fuel_regions_command(interaction: discord.Interaction):
     name="fuel-types", description="List available fuel types"
 )
 async def fuel_types_command(interaction: discord.Interaction):
-    skip_ids = {999, 1000}
-    lines = [
-        f"• **{name}**"
-        for fid, name in sorted(ALL_FUEL_TYPES.items(), key=lambda x: x[1])
-        if fid not in skip_ids
-    ]
+    lines = [f"• **{name}**" for name in sorted(fuel_names().values())]
     embed = discord.Embed(
         title="⛽ Available Fuel Types",
         description="\n".join(lines),
