@@ -14,6 +14,7 @@ Commands:
 """
 
 import asyncio
+import math
 import os
 import logging
 from datetime import date, datetime, time, timezone, timedelta
@@ -755,6 +756,27 @@ async def _before_daily_alert():
 
 
 # ---------------------------------------------------------------------------
+# Limits and errors shared by the commands
+# ---------------------------------------------------------------------------
+
+def user_cooldown():
+    """For commands that fetch from the fuel API or draw charts. A function, so
+    that each command gets a counter of its own."""
+    return app_commands.checks.cooldown(5, 60)
+
+
+@bot.tree.error
+async def on_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CommandOnCooldown):
+        await interaction.response.send_message(
+            f"⏳ Too many requests. Try again in {math.ceil(error.retry_after)} seconds.", ephemeral=True
+        )
+        return
+    name = interaction.command.name if interaction.command else "?"
+    log.error("Error in /%s", name, exc_info=error)
+
+
+# ---------------------------------------------------------------------------
 # /fuel command
 # ---------------------------------------------------------------------------
 
@@ -773,6 +795,7 @@ async def _before_daily_alert():
     ]
 )
 @app_commands.autocomplete(region=region_autocomplete, fuel_type=fuel_type_autocomplete)
+@user_cooldown()
 async def fuel_command(
     interaction: discord.Interaction,
     region: str | None = None,
@@ -858,6 +881,7 @@ async def fuel_command(
     region=region_autocomplete,
     fuel_type=fuel_type_autocomplete,
 )
+@user_cooldown()
 async def fuel_search_command(
     interaction: discord.Interaction,
     brand: str,
@@ -996,6 +1020,7 @@ async def fuel_brands_command(interaction: discord.Interaction):
 @app_commands.choices(
     fuel_type=[app_commands.Choice(name=n, value=fid) for fid, n in CYCLE_FUELS.items()]
 )
+@user_cooldown()
 async def fuel_cycle_command(
     interaction: discord.Interaction,
     fuel_type: app_commands.Choice[int] | None = None,
@@ -1053,6 +1078,7 @@ async def fuel_cycle_command(
 @app_commands.choices(
     fuel_type=[app_commands.Choice(name=n, value=fid) for fid, n in CHART_FUELS.items()]
 )
+@user_cooldown()
 async def fuel_chart_command(
     interaction: discord.Interaction,
     fuel_type: app_commands.Choice[int] | None = None,
@@ -1095,11 +1121,14 @@ async def fuel_chart_command(
     name="fuel-now",
     description="Send the daily fuel price alert to this channel right now",
 )
+@app_commands.checks.cooldown(1, 5 * 60, key=lambda i: i.channel_id)
 async def fuel_now_command(interaction: discord.Interaction):
-    await interaction.response.defer(thinking=True)
+    # Replies take the visibility of this first response, so it must be private
+    # for "Alert sent!" to be.
+    await interaction.response.defer(thinking=True, ephemeral=True)
     try:
         await send_daily_alert(interaction.channel)
-        await interaction.followup.send("✅ Alert sent!", ephemeral=True)
+        await interaction.followup.send("✅ Alert sent!")
     except Exception:
         log.exception("Error in /fuel-now")
         await interaction.followup.send(

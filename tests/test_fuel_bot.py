@@ -368,3 +368,54 @@ def test_normal_price_list_is_complete():
     embed = price_list(5, [2, 12, 5], address="1 Some St")
     assert len(embed.fields) == 3 and all(f.value.count("¢/L") == 5 for f in embed.fields)
     assert "shortened" not in embed.footer.text
+
+
+def uses_until_cooldown(command, users=(1,), channels=(1,)):
+    """How often `command` runs before its checks refuse, taking turns between users and channels."""
+    now = datetime.now().astimezone()
+    for n in range(100):
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=users[n % len(users)]), channel_id=channels[n % len(channels)], created_at=now
+        )
+        try:
+            for check in command.checks:
+                asyncio.run(check(interaction))
+        except fuel_bot.app_commands.CommandOnCooldown as e:
+            return n, e.cooldown.per
+    return None
+
+
+@pytest.mark.parametrize("name", ["fuel_command", "fuel_search_command", "fuel_cycle_command", "fuel_chart_command"])
+def test_five_uses_a_minute_per_user(name):
+    command = getattr(fuel_bot, name)  # the same users throughout: each command counts on its own
+    assert uses_until_cooldown(command, users=["a"], channels=(1, 2)) == (5, 60)
+    assert uses_until_cooldown(command, users=["b", "c"]) == (10, 60)
+
+
+def test_fuel_now_once_per_five_minutes_per_channel():
+    assert uses_until_cooldown(fuel_bot.fuel_now_command, users=(1, 2), channels=["a"]) == (1, 300)
+    assert uses_until_cooldown(fuel_bot.fuel_now_command, channels=["b", "c"]) == (2, 300)
+
+
+def test_cooldown_is_answered_privately_and_other_errors_are_logged(caplog):
+    interaction = SimpleNamespace(
+        response=SimpleNamespace(send_message=AsyncMock()), command=SimpleNamespace(name="fuel")
+    )
+    cooldown = fuel_bot.app_commands.CommandOnCooldown(fuel_bot.app_commands.Cooldown(5, 60), 41.2)
+    asyncio.run(fuel_bot.on_command_error(interaction, cooldown))
+    (text,), kwargs = interaction.response.send_message.call_args
+    assert "42 seconds" in text and kwargs == {"ephemeral": True} and not caplog.records
+
+    asyncio.run(fuel_bot.on_command_error(interaction, fuel_bot.app_commands.AppCommandError("boom")))
+    assert interaction.response.send_message.await_count == 1
+    assert "Error in /fuel" in caplog.text and "boom" in caplog.text
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("API down")])
+def test_fuel_now_replies_privately(monkeypatch, error):
+    monkeypatch.setattr(fuel_bot, "send_daily_alert", AsyncMock(side_effect=error))
+    interaction = fake_interaction()
+    interaction.channel = object()
+    asyncio.run(fuel_bot.fuel_now_command.callback(interaction))
+    assert interaction.response.defer.call_args.kwargs["ephemeral"] is True
+    assert interaction.followup.send.await_count == 1
