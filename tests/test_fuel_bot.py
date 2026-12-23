@@ -244,6 +244,28 @@ def test_early_alert_posts_once_in_14_days_and_the_hike_still_posts(clock, alert
     assert hike.title.startswith("🚨")
 
 
+@pytest.mark.parametrize("between", [("low", ""), ("unclear", "suspended"), ("unclear", "volatile")])
+def test_nothing_flips_for_10_days_after_a_hike_alert(clock, alerts, between):
+    """The share of stations jumping can hover around 10% for days while a hike spreads."""
+    assert len(alerts("hike")) == 1
+    for days in (0, 4, 9):
+        clock(NOW + timedelta(days=days))
+        assert alerts(*between) == [] and alerts("low") == [] and alerts("hike") == []
+    clock(NOW + timedelta(days=10))
+    assert alerts("hike") == []  # still the same one: it can take a week to show in the median
+    assert len(alerts("low")) == 1
+    assert len(alerts("hike")) == 1
+
+
+@pytest.mark.parametrize("then", ["low", "hike"])
+def test_alerts_resume_after_a_hike_that_came_to_nothing(clock, alerts, then):
+    assert len(alerts("hike")) == 1
+    clock(NOW + timedelta(days=5))
+    assert alerts("low") == []
+    clock(NOW + timedelta(days=12))
+    assert alerts("falling") == [] and len(alerts(then)) == 1
+
+
 @pytest.mark.parametrize("phase, reason", [
     ("falling", ""), ("unknown", "no-trend"), ("unclear", "suspended"), ("unclear", "no-wholesale"),
 ])

@@ -667,12 +667,16 @@ async def send_cycle_alert(
     await channel.send(embed=embed)
 
 
+async def posted_within(days: int, key: str) -> bool:
+    """Whether the alert whose date is kept in kv under `key` was posted in the last `days` days."""
+    last = await asyncio.to_thread(store.kv_get, key)
+    return last is not None and (datetime.now(AEST).date() - date.fromisoformat(last)).days < days
+
+
 async def maybe_send_early_alert(status: analysis.CycleStatus, sites: list[dict], prices: list[dict]):
     """Post when a hike seems to be starting, at most once in EARLY_ALERT_DAYS.
     `alerted_phase` is left alone, so the hike itself still gets announced."""
-    today = datetime.now(AEST).date()
-    last = await asyncio.to_thread(store.kv_get, "early_alert_on")
-    if last and (today - date.fromisoformat(last)).days < EARLY_ALERT_DAYS:
+    if await posted_within(EARLY_ALERT_DAYS, "early_alert_on"):
         return
     channel = bot.get_channel(DAILY_CHANNEL_ID)
     if not channel:
@@ -684,7 +688,7 @@ async def maybe_send_early_alert(status: analysis.CycleStatus, sites: list[dict]
         "has usually followed within about a week. Filling up soon makes sense."
     )
     await send_cycle_alert(channel, "🟠 Early sign of a price hike", text, 0xF39C12, sites, prices)
-    await asyncio.to_thread(store.kv_set, "early_alert_on", today.isoformat())
+    await asyncio.to_thread(store.kv_set, "early_alert_on", datetime.now(AEST).date().isoformat())
     log.info("Early hike alert sent")
 
 
@@ -707,12 +711,22 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
         return
     if await asyncio.to_thread(store.kv_get, "alerted_phase") == status.phase:
         return
+    if await posted_within(analysis.HIKE_REFRACTORY_DAYS, "hike_alert_on"):
+        # While a hike spreads, the share of stations jumping can go back and
+        # forth over the 10% mark. That's neither a new hike nor a real low. If
+        # the hike came to nothing, though, a low that lasts and the next hike
+        # still have to be announced once these days are over.
+        seen = "hike" if status.phase == "hike" else "unclear"
+        await asyncio.to_thread(store.kv_set, "alerted_phase", seen)
+        return
     channel = bot.get_channel(DAILY_CHANNEL_ID)
     if not channel:
         return
     color = 0xD63031 if status.phase == "hike" else 0x00B894
     await send_cycle_alert(channel, f"{status.emoji} {status.headline}", status.advice(), color, sites, prices)
     await asyncio.to_thread(store.kv_set, "alerted_phase", status.phase)
+    if status.phase == "hike":
+        await asyncio.to_thread(store.kv_set, "hike_alert_on", datetime.now(AEST).date().isoformat())
     log.info("Cycle alert sent: %s", status.phase)
 
 

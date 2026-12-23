@@ -426,7 +426,7 @@ def cycle_status(
     *,
     hike_share: float = 0.0,
     buy_slack: float | None = None,
-    early_warning_share: float = 0.10,
+    hike_alert_share: float = 0.10,
     tgp_history: dict[date, float] | None = None,
 ) -> CycleStatus:
     """Classify where we are in the cycle as of `today`.
@@ -487,7 +487,7 @@ def cycle_status(
     volatile = st.wholesale_range is not None and st.wholesale_range > VOLATILITY_RATIO * cal.swing
     suspended = st.days_without_hike > SUSPENDED_FACTOR * (st.typical_length or FALLBACK_LENGTH_DAYS)
 
-    if hike_share >= early_warning_share or (
+    if hike_share >= hike_alert_share or (
         st.days_since_hike is not None and st.days_since_hike <= 2
     ):
         st.phase, st.reason = "hike", ""
