@@ -72,10 +72,11 @@ def test_24h_share_counts_once_watching_for_24h(clock):
     snapshot(240.0, changed=NOW - timedelta(hours=1))
 
     clock(NOW - timedelta(minutes=30))
-    assert fuel_bot.build_cycle(2)[0].hike_share == 0
+    before, _ = fuel_bot.build_cycle(2)
+    assert before.hike_share == 0 and before.hike_sites == []
     clock(NOW)
     status, _ = fuel_bot.build_cycle(2)
-    assert status.hike_share == 1 and status.phase == "hike"
+    assert status.hike_share == 1 and status.phase == "hike" and status.hike_sites == list(SITES)
 
 
 def test_site_refresh_is_not_a_snapshot():

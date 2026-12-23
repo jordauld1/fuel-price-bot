@@ -174,28 +174,28 @@ def find_hikes(stats: list[DayStat], jump_pct: float | None = None) -> list[int]
 
 def hike_in_progress(
     changes: list[tuple[int, str, float]], now: datetime, *, jump_pct: float | None = None
-) -> tuple[float, int]:
+) -> tuple[float, int, list[int]]:
     """
     Early warning from the raw change log: the share of stations whose price
     now is up by at least `jump_pct` on what it was 24h ago. Restorations roll
-    across the city over a day or two, so this fires before the daily median
-    moves. Returns (fraction_up, stations_compared).
+    across the city over several days, so this fires before the daily median
+    moves. Returns (fraction_up, stations_compared, site_ids_up).
     """
     jump_pct = HIKE_JUMP_PCT if jump_pct is None else jump_pct
     cutoff = now - timedelta(hours=24)
     by_site: dict[int, list[tuple[datetime, float]]] = {}
     for site, ts, cents in changes:
         by_site.setdefault(site, []).append((_parse_ts(ts), cents))
-    up = total = 0
-    for series in by_site.values():
+    up, total = [], 0
+    for site, series in by_site.items():
         series.sort()
         then = [c for t, c in series if t <= cutoff]
         if not then:
             continue
         total += 1
         if series[-1][1] - then[-1] >= jump_pct * then[-1]:
-            up += 1
-    return (up / total if total else 0.0), total
+            up.append(site)
+    return (len(up) / total if total else 0.0), total, up
 
 
 @dataclass
@@ -242,7 +242,8 @@ class CycleStatus:
     cycle_lengths: list[int] = field(default_factory=list)
     typical_length: int | None = None
     est_low_in_days: int | None = None
-    hike_share: float = 0.0
+    hike_share: float = 0.0       # share of stations that jumped in the last 24h
+    hike_sites: list[int] = field(default_factory=list)  # those stations' ids, set by the caller
     early_warning: bool = False   # a hike seems to be starting (never true in phase hike)
     calibration: Calibration | None = None
     wholesale_range: float | None = None  # 14-day TGP range, c/L

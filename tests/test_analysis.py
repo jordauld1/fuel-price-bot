@@ -288,8 +288,8 @@ def test_hike_in_progress_counts_jumped_stations():
         changes.append((s, "2025-02-20 08:00", 170.0))
         if s < 4:
             changes.append((s, "2025-03-02 07:00", 215.0))
-    share, n = analysis.hike_in_progress(changes, now)
-    assert n == 10 and share == 0.4
+    share, n, up = analysis.hike_in_progress(changes, now)
+    assert n == 10 and share == 0.4 and up == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize("share, phase, early", [
