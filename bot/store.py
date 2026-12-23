@@ -5,6 +5,8 @@ Both data sources land in the same shape: a log of price *changes* per
 (site, fuel), timestamped in Brisbane local time. The QLD open-data CSVs are
 already a change log; live API snapshots are inserted the same way, keyed on
 the API's own TransactionDateUtc so repeated snapshots don't duplicate rows.
+That date also moves when a station confirms a price it already had, so those
+repeats are left out, except for one a week (see REPEAT_KEEP_DAYS).
 
 `coverage` records which days we actually have complete observations for.
 Daily stats are only computed on covered days, so a gap in collection shows
@@ -23,6 +25,11 @@ TS_FORMAT = "%Y-%m-%d %H:%M"
 # every station's current price and when it changed, so a shorter break only
 # loses the changes in between.
 MAX_SNAPSHOT_GAP = timedelta(hours=12)
+
+# A live price that only repeats the row before it is stored once that row is
+# this old, so an unchanged price still shows it's current: analysis ignores
+# stations with no row for STALE_DAYS, which has to be well above this.
+REPEAT_KEEP_DAYS = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sites (
@@ -85,14 +92,29 @@ def site_ids() -> set[int]:
 
 # --- price changes ----------------------------------------------------------
 
+def _is_repeat(last: tuple[str, float] | None, ts: str, cents: float) -> bool:
+    """Whether a live price adds nothing to `last`, the (ts, cents) before it."""
+    if last is None or last[1] != cents:
+        return False
+    age = datetime.strptime(ts, TS_FORMAT) - datetime.strptime(last[0], TS_FORMAT)
+    return age < timedelta(days=REPEAT_KEEP_DAYS)
+
+
 def add_changes(rows: list[tuple], source: str) -> int:
-    """rows: (site_id, fuel_id, ts_local, cents). Returns rows inserted."""
+    """rows: (site_id, fuel_id, ts_local, cents). Repeats from the API are left
+    out. Returns rows inserted."""
     with connect() as c:
         before = c.total_changes
-        c.executemany(
-            "INSERT OR IGNORE INTO price_changes VALUES (?,?,?,?,?)",
-            [(*r, source) for r in rows],
-        )
+        for site, fuel, ts, cents in sorted(rows, key=lambda r: r[2]):
+            if source == "api":
+                last = c.execute(
+                    "SELECT ts, cents FROM price_changes WHERE site_id=? AND fuel_id=? AND ts<=? "
+                    "ORDER BY ts DESC LIMIT 1",
+                    (site, fuel, ts),
+                ).fetchone()
+                if _is_repeat(last, ts, cents):
+                    continue
+            c.execute("INSERT OR IGNORE INTO price_changes VALUES (?,?,?,?,?)", (site, fuel, ts, cents, source))
         return c.total_changes - before
 
 
