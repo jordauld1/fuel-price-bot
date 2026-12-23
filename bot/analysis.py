@@ -233,7 +233,7 @@ class CycleStatus:
     margin_trend: float | None = None   # c/L per day over recent days (negative = falling)
     last_hike: date | None = None
     days_since_hike: int | None = None
-    days_without_hike: int | None = None  # observed stretch with no hike, may predate a gap
+    days_without_hike: int | None = None  # longest observed stretch with no hike since the last
     cycle_lengths: list[int] = field(default_factory=list)
     typical_length: int | None = None
     est_low_in_days: int | None = None
@@ -370,14 +370,18 @@ def cycle_status(
     if recent:
         st.typical_length = round(statistics.median(recent))
 
-    # Days without a restoration that we actually observed, since the last one
-    # or since the data starts. If collection has a hole in that stretch we may
-    # have missed later ones, so it ends at the gap and "days since" is unknown.
-    start = hike_days[-1] if hike_days else stats[0].day
-    after = [s.day for s in stats if s.day >= start]
-    gap = next((a for a, b in zip(after, after[1:]) if (b - a).days > 3), None)
-    st.days_without_hike = ((gap or today) - start).days
-    if hike_days and gap is None:
+    # The longest stretch without a restoration that we actually observed, since
+    # the last one or since the data starts. A hole in the data may hide one, so
+    # no stretch spans a hole, and after one "days since" is unknown.
+    start = stretch = hike_days[-1] if hike_days else stats[0].day
+    observed = [s.day for s in stats if s.day >= start]
+    longest = 0
+    for a, b in zip(observed, observed[1:]):
+        if (b - a).days > 3:
+            longest = max(longest, (a - stretch).days)
+            stretch = b
+    st.days_without_hike = max(longest, (today - stretch).days)
+    if hike_days and stretch == start:
         st.last_hike = start
         st.days_since_hike = st.days_without_hike
 

@@ -244,6 +244,17 @@ def test_quiet_stretch_without_hikes_ends_at_a_gap():
     assert st.phase == "low"  # 49 days isn't long enough to call it
 
 
+def test_quiet_stretch_after_a_gap_counts():
+    """20 quiet days, a 30-day hole, 300 quiet days: with and without a restoration before them."""
+    after_hole = quiet_days(300, first=START + timedelta(days=50))
+    for before in (quiet_days(20), quiet_since_hike(19)):
+        stats = before + after_hole
+        st = analysis.cycle_status(stats, stats[-1].day)
+        assert (st.phase, st.reason) == ("unclear", "suspended")
+        assert "for 299+ days" in st.advice()
+        assert st.last_hike is None and st.days_since_hike is None
+
+
 def test_suspended_wins_over_volatile():
     stats = flat_stretch([160.0] * 80)
     last = stats[-1].day
