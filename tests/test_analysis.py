@@ -113,6 +113,13 @@ def test_status_falling_estimates_days_to_low():
     assert st.est_low_in_days and 10 <= st.est_low_in_days <= 20
 
 
+def test_reason_is_only_given_for_unclear_and_unknown():
+    cycles = synthetic_cycle(n_cycles=3, length=40)
+    for stats, phase in ((cycles[:81], "hike"), (cycles[:100], "falling"), (flat_stretch([160.0] * 5), "low")):
+        st = analysis.cycle_status(stats, stats[-1].day)
+        assert (st.phase, st.reason) == (phase, "")
+
+
 def test_status_unknown_when_data_is_stale():
     stats = synthetic_cycle(n_cycles=2)
     st = analysis.cycle_status(stats, stats[-1].day + timedelta(days=10))

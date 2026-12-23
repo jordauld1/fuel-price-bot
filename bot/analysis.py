@@ -407,7 +407,7 @@ def cycle_status(
     if hike_share >= early_warning_share or (
         st.days_since_hike is not None and st.days_since_hike <= 2
     ):
-        st.phase = "hike"
+        st.phase, st.reason = "hike", ""
     elif suspended:
         st.phase, st.reason = "unclear", "suspended"
     elif volatile:
@@ -418,9 +418,9 @@ def cycle_status(
     elif st.margin_trend is None:
         st.phase, st.reason = "unknown", "no-trend"
     elif margin <= buy and not falling:
-        st.phase = "low"
+        st.phase, st.reason = "low", ""
     else:
-        st.phase = "falling"
+        st.phase, st.reason = "falling", ""
         estimates = []
         if falling and margin > buy:
             estimates.append((margin - buy) / -st.margin_trend)
