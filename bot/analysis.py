@@ -6,7 +6,7 @@ Brisbane unleaded runs a retail price cycle: a sharp "restoration" of roughly
 wholesale, then another restoration. Diesel generally doesn't cycle.
 
 Raw prices make a poor yardstick for "is this the bottom?" because the whole
-cycle moves with wholesale costs (it shifted ~70c/L in 2026). So the cycle is
+cycle moves with wholesale costs (they ranged over ~100c/L in 2026). So it is
 measured on the *margin*: the median street price minus the Brisbane terminal
 gate price (TGP), the wholesale price published daily by AIP.
 
@@ -31,7 +31,7 @@ HIKE_LOOKBACK_DAYS = 3
 # After a hike, skip this many days before looking for the next one.
 HIKE_REFRACTORY_DAYS = 10
 # This share of stations jumping in 24 hours is an early sign of a hike, which
-# takes about five days to spread from 10% to 50% of them. The alerts replayed
+# takes six to nine days to spread from 10% to 50% of them. The alerts replayed
 # from May 2025 to Dec 2026 came up 11 times: 8 were 5-9 days before a hike, and
 # the median rose 11-20c within 10 days of the other three.
 EARLY_SHARE = 0.05
@@ -39,7 +39,8 @@ EARLY_SHARE = 0.05
 # Buy zone = typical trough margin + this share of the typical cycle swing.
 BUY_SLACK = 0.12
 # Wholesale is "unsettled" when its 14-day range exceeds this share of the
-# typical cycle swing. Calm 2025 peaked at ~0.27; the 2026 war months ran 0.4-1.5.
+# typical cycle swing. Calm 2025 peaked at 0.24. In Mar-Aug 2026 every month but
+# May peaked at 0.45-1.5.
 VOLATILITY_RATIO = 0.33
 VOLATILITY_WINDOW_DAYS = 14
 # No restoration for this many typical cycle lengths = cycle suspended.
@@ -58,7 +59,7 @@ TGP_STALE_DAYS = 4
 # With no cycle to go by, today's margin is compared with those of the previous
 # OUTLOOK_DAYS: a high one has tended to be followed by a fall in pump prices, a
 # low one by a rise. Checked against what prices did over the next 14 days, on
-# non-overlapping days without a cycle in 2026, that was right 9 times out of 11.
+# non-overlapping days without a cycle in 2026, that was right 10 times out of 12.
 # It's a small sample, so it's told as an observation and not as a forecast.
 OUTLOOK_DAYS = 90
 OUTLOOK_MIN_DAYS = 60
