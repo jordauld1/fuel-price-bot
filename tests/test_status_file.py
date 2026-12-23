@@ -141,6 +141,19 @@ def test_another_fuel_can_be_listed(bot, monkeypatch):
     assert data["fuel"] == "Diesel" and [s["price"] for s in data["cheapest"]] == [150.0]
 
 
+@pytest.mark.parametrize("fuel_id, has_cycle", [(2, True), (12, True), (5, True), (8, True), (3, False), (14, False), (4, False)])
+def test_petrol_prices_never_give_advice_about_another_kind_of_fuel(bot, monkeypatch, fuel_id, has_cycle):
+    monkeypatch.setattr(fuel_bot, "STATUS_FUEL_ID", fuel_id)
+    assert (bot.write()["cycle"] is not None) == has_cycle
+
+
+def test_a_diesel_cycle_is_for_diesel(bot, monkeypatch):
+    monkeypatch.setattr(fuel_bot, "CYCLE_FUEL_ID", 3)
+    assert bot.write()["cycle"] is None
+    monkeypatch.setattr(fuel_bot, "STATUS_FUEL_ID", 3)
+    assert bot.write()["cycle"] is not None
+
+
 def test_a_price_that_has_not_moved_for_a_month_is_not_the_cheapest(bot):
     stale = price(2, 120.0, changed="2026-11-20T01:00:00")
     assert bot.write([stale, bot.prices[0]])["cheapest"][0]["price"] == 165.9

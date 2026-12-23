@@ -106,6 +106,9 @@ STATUS_FILE = os.environ.get("STATUS_FILE", "").strip() or os.path.join(
 STATUS_SUBURB = os.environ.get("STATUS_SUBURB", "").strip()  # blank = the whole default region
 STATUS_RADIUS_KM = max(1, _env_int("STATUS_RADIUS_KM", 5))
 STATUS_FUEL_ID = _env_int("STATUS_FUEL_ID", CYCLE_FUEL_ID)
+# Petrol grades go up and down together, so the tracked fuel's cycle does for
+# all of them. It says nothing about diesel or LPG.
+PETROL_IDS = {2, 12, 5, 8}  # Unleaded, E10, Premium 95, Premium 98
 
 # Which wholesale series each fuel is measured against. E10 is sold off the
 # ULP terminal price; premium grades carry their own margins so get none.
@@ -869,7 +872,10 @@ async def write_status(sites: list[dict], prices: list[dict]):
     try:
         updated = datetime.now(timezone.utc)
         area, radius, stations = status_stations(sites, prices)
-        cycle, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
+        cycle = None
+        if STATUS_FUEL_ID == CYCLE_FUEL_ID or {STATUS_FUEL_ID, CYCLE_FUEL_ID} <= PETROL_IDS:
+            status, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
+            cycle = status_file.cycle_facts(status)
         await asyncio.to_thread(status_file.write, STATUS_FILE, {
             "updated": f"{updated:%Y-%m-%dT%H:%M:%SZ}",
             "fuel": ALL_FUEL_TYPES.get(STATUS_FUEL_ID, CHART_FUELS.get(STATUS_FUEL_ID, "Fuel")),
@@ -882,7 +888,7 @@ async def write_status(sites: list[dict], prices: list[dict]):
                 }
                 for s in stations[:3]
             ],
-            "cycle": status_file.cycle_facts(cycle),
+            "cycle": cycle,
         })
     except Exception:
         log.exception("Status file not written")
