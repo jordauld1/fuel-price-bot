@@ -317,3 +317,11 @@ def test_only_real_prices_are_listed():
     (entries,) = fuel_bot.find_best_prices(sites, prices, top_n=5).values()
     assert [e["price"] for e in entries] == [50, 189.9, 600]
     assert fuel_bot.find_best_prices(sites, [price(1, 999.9)]) == {}
+
+
+def test_reddy_express_is_a_major_brand():
+    sites = [station(1, brand=3421193), station(2, brand=111)]  # 111 is the brand Reddy replaced
+    (entries,) = fuel_bot.find_best_prices(
+        sites, [price(1, 190), price(2, 180)], brand_ids=fuel_bot.MAJOR_BRAND_IDS
+    ).values()
+    assert [e["price"] for e in entries] == [190]

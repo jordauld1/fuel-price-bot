@@ -111,7 +111,7 @@ MAJOR_BRAND_IDS: set[int] = {
     113,      # 7-Eleven
     23,       # United
     5094,     # Puma Energy
-    111,      # Coles Express
+    3421193,  # Reddy Express
 }
 
 # Populated on startup from API
