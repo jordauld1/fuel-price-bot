@@ -4,7 +4,8 @@ External data sources for price history.
 - QLD open data: monthly CSVs of every reported price change, published on
   data.qld.gov.au a few weeks after each month ends. Used to backfill history.
 - AIP terminal gate prices: daily Brisbane wholesale ULP and diesel prices,
-  used to measure retail margin.
+  used to measure retail margin. The full history is a spreadsheet updated on
+  Fridays; a web page has the last 5 business days, updated each weekday.
 """
 
 import calendar
@@ -14,6 +15,7 @@ import logging
 import re
 import tempfile
 from datetime import date, datetime, timedelta
+from html.parser import HTMLParser
 
 import aiohttp
 import openpyxl
@@ -24,6 +26,7 @@ log = logging.getLogger("fuelbot.sources")
 
 CKAN = "https://www.data.qld.gov.au/api/3/action/package_show"
 AIP_PAGE = "https://www.aip.com.au/historical-ulp-and-diesel-tgp-data"
+AIP_DAILY_PAGE = "https://www.aip.com.au/pricing/terminal-gate-prices"
 UA = {"User-Agent": "fuel-price-bot (+https://github.com/jordauld1/fuel-price-bot)"}
 
 # CSV fuel names -> API FuelId
@@ -168,17 +171,117 @@ def parse_tgp_xlsx(data: bytes, city: str = "Brisbane") -> list[tuple[str, str, 
     return out
 
 
-async def refresh_tgp(session: aiohttp.ClientSession, to_thread) -> int:
+class _TableParser(HTMLParser):
+    """Collects every table as (nearest heading above it, rows of cell text)."""
+
+    def __init__(self):
+        super().__init__()
+        self.tables: list[tuple[str, list[list[str]]]] = []
+        self._heading = ""
+        self._inside = None  # "heading" or "cell" while its text is being read
+
+    def handle_starttag(self, tag, attrs):
+        if re.fullmatch(r"h[1-6]", tag):
+            self._heading, self._inside = "", "heading"
+        elif tag == "table":
+            self.tables.append((self._heading, []))
+        elif tag == "tr" and self.tables:
+            self.tables[-1][1].append([])
+        elif tag in ("th", "td") and self.tables and self.tables[-1][1]:
+            self.tables[-1][1][-1].append("")
+            self._inside = "cell"
+
+    def handle_endtag(self, tag):
+        if tag in ("th", "td", "tr", "table") or re.fullmatch(r"h[1-6]", tag):
+            self._inside = None
+
+    def handle_data(self, data):
+        if self._inside == "heading":
+            self._heading += data
+        elif self._inside == "cell":
+            self.tables[-1][1][-1][-1] += data
+
+
+def _parse_page_date(raw: str) -> date | None:
+    """'Thursday, 17th December 2026' -> date"""
+    m = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)\s+(\d{4})", raw, re.I)
+    if not m or m.group(2).lower() not in _MONTHS:
+        return None
+    try:
+        return date(int(m.group(3)), _MONTHS[m.group(2).lower()], int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def parse_tgp_page(page: str, city: str = "Brisbane") -> list[tuple[str, str, float]]:
+    """Parse AIP's daily page: one table per product, cities down, days across.
+    Returns [] if the layout isn't recognised."""
+    parser = _TableParser()
+    parser.feed(page)
+    out = []
+    for heading, rows in parser.tables:
+        products = [p for word, p in (("petrol", "ULP"), ("diesel", "Diesel")) if word in heading.lower()]
+        # A heading naming both can't say which product the table is.
+        if len(products) != 1 or not rows:
+            continue
+        days = [_parse_page_date(cell) for cell in rows[0]]
+        for row in rows[1:]:
+            # A row of another width doesn't line up with the dates.
+            if not row or len(row) != len(days) or city.lower() not in row[0].lower():
+                continue
+            for d, cell in zip(days, row):
+                try:
+                    cents = float(cell)
+                except ValueError:
+                    continue
+                if d is not None and 50 <= cents <= 600:
+                    out.append((d.isoformat(), products[0], cents))
+    return out
+
+
+async def _refresh_tgp_sheet(session: aiohttp.ClientSession, to_thread) -> list[tuple[str, str, float]]:
     async with session.get(AIP_PAGE, headers=UA) as r:
         r.raise_for_status()
         page = await r.text()
     links = re.findall(r'href="([^"]*AIP_TGP_Data_[^"]*\.xlsx)"', page)
     if not links:
         raise RuntimeError("AIP page has no TGP spreadsheet link (layout changed?)")
+    # Each update gets a new link, so a known one has nothing new in it.
+    if await to_thread(store.kv_get, "tgp_sheet") == links[0]:
+        return []
     async with session.get(links[0], headers=UA) as r:
         r.raise_for_status()
         data = await r.read()
     rows = await to_thread(parse_tgp_xlsx, data)
+    if not rows:
+        raise RuntimeError("AIP spreadsheet has no prices (layout changed?)")
     await to_thread(store.upsert_tgp, rows)
+    await to_thread(store.kv_set, "tgp_sheet", links[0])
+    return rows
+
+
+async def _refresh_tgp_daily(session: aiohttp.ClientSession, to_thread) -> list[tuple[str, str, float]]:
+    async with session.get(AIP_DAILY_PAGE, headers=UA) as r:
+        r.raise_for_status()
+        page = await r.text()
+    rows = parse_tgp_page(page)
+    if not rows:
+        raise RuntimeError("AIP daily page has no prices (layout changed?)")
+    await to_thread(store.upsert_tgp, rows)
+    return rows
+
+
+async def refresh_tgp(session: aiohttp.ClientSession, to_thread) -> int:
+    """Update wholesale prices from both AIP sources. Raises only if both fail."""
+    rows, errors = [], []
+    # Spreadsheet first, so the fresher daily page wins where they overlap.
+    for name, refresh in (("spreadsheet", _refresh_tgp_sheet), ("daily page", _refresh_tgp_daily)):
+        try:
+            rows += await refresh(session, to_thread)
+        except Exception as e:
+            log.exception("TGP: %s failed", name)
+            errors.append(e)
+    if len(errors) == 2:
+        raise RuntimeError("TGP: spreadsheet and daily page both failed") from errors[-1]
     log.info("TGP: %d rows, latest %s", len(rows), max(r[0] for r in rows) if rows else "-")
     return len(rows)
