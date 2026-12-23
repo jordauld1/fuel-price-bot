@@ -33,7 +33,7 @@
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "Authorization", "value": "FPDAPI SubscriberToken REPLACE_WITH_SUBSCRIBER_TOKEN" }
+            { "name": "Authorization", "value": "FPDAPI SubscriberToken=REPLACE_WITH_SUBSCRIBER_TOKEN" }
           ]
         },
         "options": {
@@ -65,7 +65,7 @@
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "Authorization", "value": "FPDAPI SubscriberToken REPLACE_WITH_SUBSCRIBER_TOKEN" }
+            { "name": "Authorization", "value": "FPDAPI SubscriberToken=REPLACE_WITH_SUBSCRIBER_TOKEN" }
           ]
         },
         "options": {

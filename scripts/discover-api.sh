@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Discover QLD Fuel Price API structure - run this after getting your subscriber token
-# Usage: FPQ_SUBSCRIBER_TOKEN=your-token ./scripts/discover-api.sh
+# Show the regions, brands, fuel types and data format of the Queensland fuel price API.
+# Run it from the repo folder once your token is in .env, or give the token directly:
+# FPQ_SUBSCRIBER_TOKEN=your-token ./scripts/discover-api.sh
 
 set -euo pipefail
 
-if [[ -z "${FPQ_SUBSCRIBER_TOKEN:-}" ]]; then
-  if [[ -f .env ]]; then
-    export $(grep -v '^#' .env | xargs)
-  fi
+# Only the token: nothing else in .env is needed here.
+if [[ -z "${FPQ_SUBSCRIBER_TOKEN:-}" && -f .env ]]; then
+  FPQ_SUBSCRIBER_TOKEN=$(sed -n 's/^FPQ_SUBSCRIBER_TOKEN=//p' .env | tail -n 1 | tr -d "\r\"' ")
 fi
 
 if [[ -z "${FPQ_SUBSCRIBER_TOKEN:-}" ]]; then
@@ -23,7 +23,8 @@ echo "QLD Fuel Price API Discovery"
 echo "============================================"
 echo ""
 
-echo "--- Geographic Regions ---"
+# GeoRegionLevel 1 = suburb, 2 = city or council area, 3 = state
+echo "--- Geographic Regions (all of Australia, so it's long) ---"
 curl -s -H "Authorization: ${AUTH_HEADER}" \
   -H "Content-Type: application/json" \
   "${API_BASE}/Subscriber/GetCountryGeographicRegions?countryId=21" | python3 -m json.tool
@@ -41,7 +42,7 @@ curl -s -H "Authorization: ${AUTH_HEADER}" \
   "${API_BASE}/Subscriber/GetCountryFuelTypes?countryId=21" | python3 -m json.tool
 echo ""
 
-echo "--- Sample Site Details (first region, limited) ---"
+echo "--- Sample Site Details (from all of Queensland: level 3, id 1) ---"
 curl -s -H "Authorization: ${AUTH_HEADER}" \
   -H "Content-Type: application/json" \
   "${API_BASE}/Subscriber/GetFullSiteDetails?countryId=21&geoRegionLevel=3&geoRegionId=1" | python3 -c "
@@ -60,7 +61,7 @@ elif isinstance(data, list) and len(data) > 0:
 "
 echo ""
 
-echo "--- Sample Prices (first region, limited) ---"
+echo "--- Sample Prices (from all of Queensland: level 3, id 1) ---"
 curl -s -H "Authorization: ${AUTH_HEADER}" \
   -H "Content-Type: application/json" \
   "${API_BASE}/Price/GetSitesPrices?countryId=21&geoRegionLevel=3&geoRegionId=1" | python3 -c "
@@ -79,9 +80,6 @@ elif isinstance(data, list) and len(data) > 0:
 "
 echo ""
 echo "============================================"
-echo "Use the output above to verify/adjust:"
-echo "  1. The correct geoRegionId for Brisbane"
-echo "  2. Brand names for major retailers"
-echo "  3. Fuel type names matching your preferences"
-echo "  4. Field names in the Code node if they differ"
+echo "For another default region, find its GeoRegionId above (GeoRegionLevel 2)"
+echo "and set FPQ_GEO_REGION_ID and FPQ_DEFAULT_REGION_NAME in .env."
 echo "============================================"
