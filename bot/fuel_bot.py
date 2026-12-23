@@ -796,11 +796,20 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
         if status.reason in ("suspended", "volatile"):
             await asyncio.to_thread(store.kv_set, "alerted_phase", "unclear")
         return
-    if status.phase not in ("low", "hike"):
+    alerted = await asyncio.to_thread(store.kv_get, "alerted_phase")
+    recent_hike = await posted_within(analysis.HIKE_REFRACTORY_DAYS, "hike_alert_on")
+    if status.phase == "falling" and alerted == "hike" and not recent_hike:
+        # That hike is over, so the next one is news even if no low comes first.
+        # Not after a low: near the bottom, prices go back and forth between low
+        # and falling.
+        await asyncio.to_thread(store.kv_set, "alerted_phase", "falling")
+    if status.phase not in ("low", "hike") or status.phase == alerted:
         return
-    if await asyncio.to_thread(store.kv_get, "alerted_phase") == status.phase:
+    if status.phase == "hike" and alerted == "falling" and not status.median_jumped:
+        # Before the low, a tenth of the stations can jump days ahead of the rest:
+        # 2-4 days in three cycles of 2025. That's still only an early sign.
         return
-    if await posted_within(analysis.HIKE_REFRACTORY_DAYS, "hike_alert_on"):
+    if recent_hike:
         # While a hike spreads, the share of stations jumping can go back and
         # forth over the 10% mark. That's neither a new hike nor a real low. If
         # the hike came to nothing, though, a low that lasts and the next hike

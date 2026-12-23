@@ -283,6 +283,40 @@ def test_alerts_resume_after_a_hike_that_came_to_nothing(clock, alerts, then):
     assert alerts("falling") == [] and len(alerts(then)) == 1
 
 
+MEDIAN_JUMPED = {"days_since_hike": 0}
+
+
+def test_next_hike_is_announced_without_a_low_in_between(clock, alerts):
+    assert len(alerts("hike")) == 1
+    clock(NOW + timedelta(days=9))
+    assert alerts("falling") == []
+    clock(NOW + timedelta(days=10))
+    assert alerts("hike", **MEDIAN_JUMPED) == []  # not seen falling yet since the 10 days were over
+    assert alerts("falling") == [] and len(alerts("hike", **MEDIAN_JUMPED)) == 1
+    assert alerts("falling") == [] and alerts("hike", **MEDIAN_JUMPED) == []  # the 10 days start again
+
+
+@pytest.mark.parametrize("days_since_hike, posts", [(None, 0), (40, 0), (3, 0), (2, 1), (0, 1)])
+def test_without_a_low_a_hike_has_to_show_in_the_median(clock, alerts, days_since_hike, posts):
+    """In Aug, Oct and Nov 2025, 10% of stations jumped 2-4 days before the others, with the low yet to come."""
+    assert len(alerts("hike")) == 1
+    clock(NOW + timedelta(days=40))
+    assert alerts("falling") == []
+    assert len(alerts("hike", days_since_hike=days_since_hike)) == posts
+    assert len(alerts("low")) == 1 - posts  # the low, and the hike after it, are announced as usual
+    assert len(alerts("hike")) == 1 - posts
+
+
+def test_low_is_announced_once_while_prices_go_back_and_forth_near_the_bottom(clock, alerts):
+    assert len(alerts("hike")) == 1
+    clock(NOW + timedelta(days=30))
+    assert alerts("falling") == [] and len(alerts("low")) == 1
+    for days in range(31, 50):
+        clock(NOW + timedelta(days=days))
+        assert alerts("falling") == [] and alerts("low") == []
+    assert len(alerts("hike")) == 1
+
+
 @pytest.mark.parametrize("phase, reason", [
     ("falling", ""), ("unknown", "no-trend"), ("unclear", "suspended"), ("unclear", "no-wholesale"),
 ])

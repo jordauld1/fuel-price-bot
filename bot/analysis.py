@@ -268,6 +268,11 @@ class CycleStatus:
         return self.calibration.buy_threshold
 
     @property
+    def median_jumped(self) -> bool:
+        """Whether the median has just jumped, not only the price at some stations."""
+        return self.days_since_hike is not None and self.days_since_hike <= 2
+
+    @property
     def tgp_stale(self) -> bool:
         s = self.latest
         return bool(s and s.tgp_day and (s.day - s.tgp_day).days > TGP_STALE_DAYS)
@@ -486,9 +491,7 @@ def cycle_status(
     volatile = st.wholesale_range is not None and st.wholesale_range > VOLATILITY_RATIO * cal.swing
     suspended = st.days_without_hike > SUSPENDED_FACTOR * (st.typical_length or FALLBACK_LENGTH_DAYS)
 
-    if hike_share >= hike_alert_share or (
-        st.days_since_hike is not None and st.days_since_hike <= 2
-    ):
+    if hike_share >= hike_alert_share or st.median_jumped:
         st.phase, st.reason = "hike", ""
     elif suspended:
         st.phase, st.reason = "unclear", "suspended"
