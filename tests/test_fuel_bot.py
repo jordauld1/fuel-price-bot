@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import aiohttp
 import pytest
 
 import fuel_bot
@@ -181,3 +182,73 @@ def test_low_is_announced_again_only_after_a_disrupted_cycle(monkeypatch, reason
     assert channel.send.await_count == 1
     check("low")
     assert channel.send.await_count == alerts
+
+
+def http_error(status):
+    return aiohttp.ClientResponseError(None, (), status=status, message="refused")
+
+
+@pytest.mark.parametrize("status, tries", [(401, 1), (403, 1), (500, 3)])
+def test_api_get_does_not_retry_a_refused_token(monkeypatch, caplog, status, tries):
+    requested = []
+
+    class Session:
+        def get(self, url, **kwargs):
+            requested.append(url)
+            raise http_error(status)
+
+    monkeypatch.setattr(fuel_bot, "get_session", AsyncMock(return_value=Session()))
+    monkeypatch.setattr(fuel_bot.asyncio, "sleep", AsyncMock())
+    with pytest.raises(aiohttp.ClientResponseError):
+        asyncio.run(fuel_bot.api_get("/Subscriber/GetCountryBrands"))
+    assert len(requested) == tries
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == (1 if tries == 1 else 0) and all("FPQ_SUBSCRIBER_TOKEN" in e for e in errors)
+
+
+def test_reference_data_is_retried_until_it_loads(monkeypatch):
+    waits = []
+    for error in (aiohttp.ClientError("down"), http_error(401), None, asyncio.TimeoutError()):
+        monkeypatch.setattr(fuel_bot, "api_get", AsyncMock(side_effect=error, return_value={}))
+        asyncio.run(fuel_bot.reference_loop())
+        waits.append((fuel_bot.reference_loop.hours, fuel_bot.reference_loop.minutes))
+    assert waits == [(0, 5), (0, 5), (24, 0), (0, 5)]
+
+
+class FakeLoop:
+    def __init__(self):
+        self.starts = 0
+
+    def is_running(self):
+        return self.starts > 0
+
+    def start(self):
+        self.starts += 1
+
+
+@pytest.fixture
+def ready(monkeypatch):
+    """on_ready with Discord, the loops and the fuel API faked (the API is down)."""
+    bot = SimpleNamespace(user=SimpleNamespace(id=1), tree=SimpleNamespace(sync=AsyncMock(return_value=[])))
+    loops = [FakeLoop() for _ in range(3)]
+    monkeypatch.setattr(fuel_bot, "bot", bot)
+    monkeypatch.setattr(fuel_bot, "DAILY_CHANNEL_ID", 1)
+    monkeypatch.setattr(fuel_bot, "_commands_synced", False)
+    monkeypatch.setattr(fuel_bot, "api_get", AsyncMock(side_effect=aiohttp.ClientError("down")))
+    for name, loop in zip(("reference_loop", "daily_fuel_alert", "history_sync_loop"), loops):
+        monkeypatch.setattr(fuel_bot, name, loop)
+    return SimpleNamespace(run=lambda: asyncio.run(fuel_bot.on_ready()), sync=bot.tree.sync, loops=loops)
+
+
+def test_on_ready_twice_starts_and_syncs_once(ready):
+    ready.run()
+    ready.run()
+    assert [loop.starts for loop in ready.loops] == [1, 1, 1]
+    assert ready.sync.await_count == 1
+
+
+def test_on_ready_syncs_again_after_a_failed_sync(ready):
+    ready.sync.side_effect = [RuntimeError("Discord hiccup"), [], []]
+    for _ in range(3):
+        ready.run()
+    assert ready.sync.await_count == 2

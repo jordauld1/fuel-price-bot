@@ -161,7 +161,10 @@ async def api_get(path: str, params: dict | None = None, attempts: int = 3) -> d
             ) as resp:
                 resp.raise_for_status()
                 return await resp.json()
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if isinstance(e, aiohttp.ClientResponseError) and e.status in (401, 403):
+                log.error("The fuel API refused access (HTTP %d): check FPQ_SUBSCRIBER_TOKEN", e.status)
+                raise
             if attempt == attempts:
                 raise
             log.warning("API %s failed (attempt %d/%d), retrying", path, attempt, attempts)
@@ -191,6 +194,19 @@ async def load_reference_data():
             ALL_REGIONS.append(r)
     ALL_REGIONS.sort(key=lambda x: x["Name"])
     log.info("Loaded %d QLD regions", len(ALL_REGIONS))
+
+
+@tasks.loop(minutes=5)
+async def reference_loop():
+    """Retries every 5 minutes until the names load, then refreshes them daily.
+    Until then prices show fallback names ("Brand 5")."""
+    try:
+        await load_reference_data()
+    except Exception:
+        log.exception("Loading brands, fuel types and regions failed")
+        reference_loop.change_interval(minutes=5)
+    else:
+        reference_loop.change_interval(hours=24)
 
 
 async def fetch_prices(
@@ -561,18 +577,19 @@ async def _before_history_sync():
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
+_commands_synced = False
 
 
 @bot.event
 async def on_ready():
+    """Runs again whenever Discord drops the session, so everything here has to
+    be safe to repeat. Nothing here may depend on the fuel API being up."""
+    global _commands_synced
     log.info("Bot ready as %s (ID: %s)", bot.user, bot.user.id)
     await asyncio.to_thread(store.init)
-    await load_reference_data()
-    try:
-        synced = await bot.tree.sync()
-        log.info("Synced %d slash commands", len(synced))
-    except Exception:
-        log.exception("Failed to sync commands")
+
+    if not reference_loop.is_running():
+        reference_loop.start()
 
     # Start the daily alert loop
     if DAILY_CHANNEL_ID:
@@ -586,6 +603,15 @@ async def on_ready():
     # a few minutes); the sync loop then starts live snapshots.
     if not history_sync_loop.is_running():
         history_sync_loop.start()
+
+    if not _commands_synced:
+        _commands_synced = True  # set first: a reconnect can land here during the sync
+        try:
+            synced = await bot.tree.sync()
+            log.info("Synced %d slash commands", len(synced))
+        except Exception:
+            _commands_synced = False
+            log.exception("Failed to sync commands")
 
 
 # ---------------------------------------------------------------------------
