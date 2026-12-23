@@ -217,6 +217,17 @@ At first the bot may say that it's still learning the current trend. That takes 
 - `SNAPSHOT_MINUTES` can't be less than 5, to go easy on the API. If you set it above 40, the health check allows three times that instead of 2 hours.
 - `CYCLE_ALERTS=false` turns off all three alerts, but not the daily post.
 - `FUEL_DB_PATH` is where the database is. The Docker image sets it, so you only need it to run the bot without Docker.
+- `STATUS_FILE` is where the status file goes. The default is a `public` folder next to the database.
+
+### Status file
+
+After each snapshot the bot writes `data/public/status.json`, so a dashboard on the same machine can show the prices without Discord. It has:
+
+- `updated`: when the prices were read (UTC). If it's more than an hour or two old, the bot has stopped getting prices.
+- `cheapest`: up to 3 stations, for the fuel in `fuel`. They are within `radiusKm` of `area` if you set `STATUS_SUBURB`, or anywhere in the region if not. Prices that haven't moved for 30 days are left out.
+- `cycle`: what the bot makes of the price cycle. `action` is `fill`, `wait` or `none`. `day` is null when there's no regular cycle to count in.
+
+To share it with another container, mount the `data/public` folder read-only. Don't mount the file itself: it's replaced each time, and the container would keep seeing the first one.
 
 ## Updating
 
@@ -261,6 +272,7 @@ To use it, import it and replace the token, webhook URL and region in n8n.
 | `bot/analysis.py` | Price cycle detection |
 | `bot/nearby.py` | Finding stations around a suburb |
 | `bot/store.py` | Price history in SQLite |
+| `bot/status_file.py` | The status file for other programs |
 | `bot/sources.py` | Fetching Queensland open data and AIP wholesale prices |
 | `bot/charts.py` | Drawing the charts |
 | `bot/healthcheck.py` | The container's health check |

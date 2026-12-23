@@ -3,6 +3,7 @@
 import asyncio
 import os
 import sys
+import tempfile
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,6 +16,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bot"))
 # fuel_bot reads its settings on import, and needs these two to be set.
 os.environ["DISCORD_BOT_TOKEN"] = "test"
 os.environ["FPQ_SUBSCRIBER_TOKEN"] = "test"
+# A snapshot in a test must not write to the real data folder.
+_status_dir = tempfile.TemporaryDirectory()
+os.environ["STATUS_FILE"] = os.path.join(_status_dir.name, "status.json")
 
 import store  # noqa: E402
 

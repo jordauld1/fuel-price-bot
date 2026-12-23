@@ -32,6 +32,7 @@ import analysis
 import charts
 import nearby
 import sources
+import status_file
 import store
 
 # Before the settings are read, so a bad one can be reported.
@@ -96,6 +97,15 @@ if os.environ.get("CYCLE_BUY_SLACK", "").strip():
 CYCLE_ALERTS = (os.environ.get("CYCLE_ALERTS", "").strip() or "true").lower() in ("1", "true", "yes")
 EARLY_ALERT_DAYS = 14  # at most one early hike alert in this many days
 DAILY_CHART_DAYS = _env_int("DAILY_CHART_DAYS", 90)  # 0 disables
+
+# The status file: the cheapest stations and the cycle, for other programs to read.
+# It gets a folder of its own, so that can be shared without the database.
+STATUS_FILE = os.environ.get("STATUS_FILE", "").strip() or os.path.join(
+    os.path.dirname(store.DB_PATH), "public", "status.json"
+)
+STATUS_SUBURB = os.environ.get("STATUS_SUBURB", "").strip()  # blank = the whole default region
+STATUS_RADIUS_KM = max(1, _env_int("STATUS_RADIUS_KM", 5))
+STATUS_FUEL_ID = _env_int("STATUS_FUEL_ID", CYCLE_FUEL_ID)
 
 # Which wholesale series each fuel is measured against. E10 is sold off the
 # ULP terminal price; premium grades carry their own margins so get none.
@@ -832,12 +842,59 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
     log.info("Cycle alert sent: %s", status.phase)
 
 
+def status_stations(sites: list[dict], prices: list[dict]) -> tuple[str, int | None, list[dict]]:
+    """(area, radius in km or None, stations cheapest first) for the status file."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    # A price nobody has touched for a month may be a closed station's, and the
+    # file has no room to say so.
+    current = [
+        p for p in prices
+        if (changed := changed_at(p)) is not None and now - changed <= timedelta(days=OLD_PRICE_DAYS)
+    ]
+    found = sum(find_best_prices(sites, current, fuel_ids={STATUS_FUEL_ID}, top_n=None).values(), [])
+    if STATUS_SUBURB:
+        try:
+            name, centre = resolve_suburb(STATUS_SUBURB)
+            return name, STATUS_RADIUS_KM, nearby.within(found, centre, STATUS_RADIUS_KM)
+        except UnknownOption as e:
+            # Also right after a start, until the names have loaded.
+            log.warning("STATUS_SUBURB can't be used yet, listing all of %s: %s", DEFAULT_REGION_NAME, e)
+    return DEFAULT_REGION_NAME, None, found
+
+
+async def write_status(sites: list[dict], prices: list[dict]):
+    """Update the status file. Never raises: the snapshot and the alerts matter more."""
+    if not prices:
+        return  # the last file shows its age
+    try:
+        updated = datetime.now(timezone.utc)
+        area, radius, stations = status_stations(sites, prices)
+        cycle, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
+        await asyncio.to_thread(status_file.write, STATUS_FILE, {
+            "updated": f"{updated:%Y-%m-%dT%H:%M:%SZ}",
+            "fuel": ALL_FUEL_TYPES.get(STATUS_FUEL_ID, CHART_FUELS.get(STATUS_FUEL_ID, "Fuel")),
+            "area": area,
+            "radiusKm": radius,
+            "cheapest": [
+                {
+                    "price": s["price"], "brand": s["brand"], "station": s["station"], "address": s["address"],
+                    "km": round(s["km"], 1) if "km" in s else None,
+                }
+                for s in stations[:3]
+            ],
+            "cycle": status_file.cycle_facts(cycle),
+        })
+    except Exception:
+        log.exception("Status file not written")
+
+
 @tasks.loop(minutes=SNAPSHOT_MINUTES)
 async def snapshot_loop():
     try:
         sites, prices = await fetch_prices(DEFAULT_REGION_LEVEL, DEFAULT_REGION_ID, fresh=True)
         added = await record_snapshot(sites, prices)
         log.info("Snapshot: %d prices, %d new changes", len(prices), added)
+        await write_status(sites, prices)
         await maybe_send_cycle_alert(sites, prices)
     except Exception:
         log.exception("Snapshot failed")
