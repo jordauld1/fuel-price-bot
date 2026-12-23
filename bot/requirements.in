@@ -1,0 +1,6 @@
+# What the bot uses directly. requirements.txt is made from this and has the
+# exact version of everything; the README says how.
+discord.py>=2.3
+aiohttp>=3.9
+matplotlib>=3.8
+openpyxl>=3.1
