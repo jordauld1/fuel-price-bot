@@ -474,8 +474,10 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
     status, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
     if status.phase == "unclear":
         # Silently re-arm, so the first real low or hike after a disrupted
-        # stretch always gets announced.
-        await asyncio.to_thread(store.kv_set, "alerted_phase", "unclear")
+        # stretch always gets announced. A missing wholesale price disrupts
+        # only our view of the cycle, so what was announced still stands.
+        if status.reason in ("suspended", "volatile"):
+            await asyncio.to_thread(store.kv_set, "alerted_phase", "unclear")
         return
     if status.phase not in ("low", "hike"):
         return

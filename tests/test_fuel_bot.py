@@ -10,6 +10,7 @@ import pytest
 
 import fuel_bot
 import store
+from analysis import CycleStatus, DayStat
 
 pytestmark = pytest.mark.usefixtures("db")
 
@@ -114,3 +115,24 @@ def test_fuel_cycle_answers_before_there_is_any_history():
     interaction = fake_interaction()
     asyncio.run(fuel_bot.fuel_cycle_command.callback(interaction))
     assert interaction.followup.send.call_args.kwargs["embed"].title == "❔ Not enough recent data yet"
+
+
+@pytest.mark.parametrize("reason, alerts", [("no-wholesale", 1), ("suspended", 2), ("volatile", 2)])
+def test_low_is_announced_again_only_after_a_disrupted_cycle(monkeypatch, reason, alerts):
+    channel = SimpleNamespace(send=AsyncMock())
+    monkeypatch.setattr(fuel_bot, "CYCLE_ALERTS", True)
+    monkeypatch.setattr(fuel_bot, "DAILY_CHANNEL_ID", 1)
+    monkeypatch.setattr(fuel_bot.bot, "get_channel", lambda channel_id: channel)
+
+    def check(phase, reason=""):
+        status = CycleStatus(phase, reason, latest=DayStat(NOW.date(), 192.0, 185.0, 400, 187.5))
+        monkeypatch.setattr(fuel_bot, "build_cycle", lambda fuel_id: (status, None))
+        asyncio.run(fuel_bot.maybe_send_cycle_alert([], []))
+
+    check("low")
+    check("low")
+    assert channel.send.await_count == 1
+    check("unclear", reason)
+    assert channel.send.await_count == 1
+    check("low")
+    assert channel.send.await_count == alerts
