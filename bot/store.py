@@ -118,6 +118,32 @@ def add_changes(rows: list[tuple], source: str) -> int:
         return c.total_changes - before
 
 
+def compact() -> int:
+    """Remove the repeats that add_changes now leaves out, and shrink the file.
+    Returns rows removed.
+
+    Only needed once, for a database from before that, so the bot never calls
+    it. Stop the bot and back up data/ first, then run:
+    docker compose run --rm fuel-bot python -c "import store; print(store.compact())"
+    """
+    removed = 0
+    with connect() as c:
+        for key in c.execute("SELECT DISTINCT site_id, fuel_id FROM price_changes").fetchall():
+            last, repeats = None, []
+            for ts, cents, source in c.execute(
+                "SELECT ts, cents, source FROM price_changes WHERE site_id=? AND fuel_id=? ORDER BY ts", key
+            ):
+                if source == "api" and _is_repeat(last, ts, cents):
+                    repeats.append((*key, ts))
+                else:
+                    last = ts, cents
+            c.executemany("DELETE FROM price_changes WHERE site_id=? AND fuel_id=? AND ts=?", repeats)
+            removed += len(repeats)
+    with connect() as c:  # not possible inside the transaction above
+        c.execute("VACUUM")
+    return removed
+
+
 def load_changes(fuel_id: int, since: datetime) -> list[tuple[int, str, float]]:
     """All changes for a fuel from `since` onward, ordered by site then time."""
     with connect() as c:

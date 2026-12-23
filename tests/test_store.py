@@ -1,5 +1,6 @@
 """Tests for the SQLite store (temporary database)."""
 
+import random
 from datetime import datetime, timedelta
 
 import pytest
@@ -55,6 +56,12 @@ def test_every_change_is_stored():
     assert stored() == rows
 
 
+def test_rows_are_compared_in_time_order():
+    assert store.add_changes([row(6, 189.9), row(5, 189.9)], "api") == 1
+    assert store.add_changes([row(3, 189.9)], "api") == 1  # a later row isn't what it repeats
+    assert stored() == [row(3, 189.9), row(5, 189.9)]
+
+
 def test_only_the_same_station_and_fuel_can_repeat_a_price():
     rows = [row(0, 189.9), row(1, 189.9, fuel=12), row(2, 189.9, site=2)]
     assert store.add_changes(rows, "api") == 3
@@ -64,6 +71,67 @@ def test_csv_rows_are_all_stored_and_can_be_repeated():
     assert store.add_changes([row(0, 189.9), row(1, 189.9)], "csv") == 2
     assert store.add_changes([row(2, 189.9), row(9, 179.9)], "api") == 1
     assert stored() == [row(0, 189.9), row(1, 189.9), row(9, 179.9)]
+
+
+def store_raw(rows, source="api"):
+    """Store every row, as add_changes did before it left out repeats."""
+    with store.connect() as c:
+        c.executemany(f"INSERT OR IGNORE INTO price_changes VALUES (?,?,?,?,'{source}')", rows)
+
+
+def random_history(seed, days=150, sites=30):
+    """Stations that confirm their price every day or two and seldom change it,
+    some of them for months. The first weeks are from the CSVs."""
+    rng = random.Random(seed)
+    csv, api = [], []
+    for site in range(sites):
+        for fuel in (2, 12):
+            day, cents, often = rng.random(), 180.0, rng.choice((0, 0.02, 0.2, 0.6))
+            while day < days:
+                (csv if day < 40 else api).append(row(day, cents, site, fuel))
+                day += rng.uniform(0.01, 2)
+                if rng.random() < often:
+                    cents = rng.choice((170.0, 180.0, 190.0, 215.0))
+    return csv, api
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_compact_changes_nothing_but_the_number_of_rows(seed):
+    csv, api = random_history(seed)
+    store_raw(csv, "csv")
+    store_raw(api)
+    days = [START.date() + timedelta(days=d) for d in range(1, 151)]
+    times = [START + timedelta(days=d) for d in range(41, 151, 7)]
+
+    def results():
+        changes = store.load_changes(2, START)
+        shares = [
+            analysis.hike_in_progress([c for c in changes if c[1] <= t.strftime(store.TS_FORMAT)], t) for t in times
+        ]
+        return analysis.daily_stats(changes, days, set(days)), shares
+
+    before, rows = results(), len(stored())
+    removed = store.compact()
+    assert removed > len(api) / 2 and len(stored()) == rows - removed
+    assert results() == before
+    assert len(before[0]) == 150 and any(share for share, _, _ in before[1])
+    assert set(csv) <= set(stored())
+    assert store.compact() == 0
+
+
+def test_compact_keeps_the_same_rows_as_storing_them_now(tmp_path, monkeypatch):
+    csv, api = random_history(1)
+    store_raw(csv, "csv")
+    store_raw(api)
+    store.compact()
+    compacted = stored()
+    monkeypatch.setattr(store, "DB_PATH", str(tmp_path / "fresh.db"))
+    store.init()
+    store.add_changes(csv, "csv")
+    api.sort(key=lambda r: r[2])
+    for i in range(0, len(api), 100):
+        store.add_changes(api[i:i + 100], "api")
+    assert stored() == compacted
 
 
 def test_a_price_that_never_changes_still_counts():
