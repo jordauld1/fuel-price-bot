@@ -358,6 +358,11 @@ FUEL_EMOJI = {
 FUEL_SORT_ORDER = [2, 12, 999, 5, 8, 13, 3, 6, 14, 1000, 19, 4, 11, 16, 21, 22, 23]
 
 
+# Discord refuses the whole message if either is exceeded.
+FIELD_LIMIT = 1024
+EMBED_LIMIT = 6000
+
+
 def build_price_embed(
     best_prices: dict[str, list[dict]],
     *,
@@ -365,7 +370,8 @@ def build_price_embed(
     brands_label: str,
     top_n: int,
 ) -> discord.Embed:
-    """Build a Discord embed from best prices."""
+    """Build a Discord embed from best prices. What doesn't fit is left out:
+    the dearest stations of a fuel first, then the last fuels."""
     now = datetime.now(AEST)
     date_str = now.strftime("%A, %d %B %Y %I:%M %p")
 
@@ -383,6 +389,10 @@ def build_price_embed(
         color=0x00B894,
         timestamp=now,
     )
+
+    footer = "Data: QLD Fuel Price Reporting Scheme"
+    embed.set_footer(text=f"{footer} · shortened to fit")
+    shortened = False
 
     # Sort fuel types by preference
     def sort_key(item):
@@ -402,13 +412,17 @@ def build_price_embed(
                 f"{medal} **{e['price']:.1f} ¢/L** — {e['brand']}{age_note(e['changed'])}\n"
                 f"  {e['station']}, {e['address']}"
             )
-        embed.add_field(
-            name=f"{emoji} {fuel_name}",
-            value="\n".join(lines),
-            inline=False,
-        )
+        while len("\n".join(lines)) > FIELD_LIMIT:
+            lines.pop()
+            shortened = True
+        name, value = f"{emoji} {fuel_name}", "\n".join(lines)
+        if len(embed) + len(name) + len(value) > EMBED_LIMIT:
+            shortened = True
+            break
+        embed.add_field(name=name, value=value, inline=False)
 
-    embed.set_footer(text="Data: QLD Fuel Price Reporting Scheme")
+    if not shortened:
+        embed.set_footer(text=footer)
     return embed
 
 

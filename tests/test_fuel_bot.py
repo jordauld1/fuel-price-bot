@@ -345,3 +345,26 @@ def test_missing_date_is_not_noted_or_stored(clock):
     (entries,) = fuel_bot.find_best_prices([station(1)], [undated]).values()
     assert fuel_bot.age_note(entries[0]["changed"]) == ""
     assert asyncio.run(fuel_bot.record_snapshot([], [undated, price(2, 189.9, changed=None), price(3, 189.9)])) == 1
+
+
+def price_list(stations, fuels, address):
+    sites = [station(s, address=address) for s in range(1, stations + 1)]
+    prices = [price(s, 180 + s, fuel=f) for s in range(1, stations + 1) for f in fuels]
+    best = fuel_bot.find_best_prices(sites, prices, top_n=stations)
+    return fuel_bot.build_price_embed(best, region_name="Brisbane", brands_label="All", top_n=stations)
+
+
+def test_oversized_price_list_is_cut_to_fit_discord():
+    fuels = fuel_bot.FUEL_SORT_ORDER[:12]
+    embed = price_list(10, fuels, address="x" * 120)
+    assert len(embed) <= 6000 and all(len(f.value) <= 1024 for f in embed.fields)
+    # The cheapest stations and the most common fuels are the ones that stay.
+    assert [f.name for f in embed.fields] == [f"{fuel_bot.FUEL_EMOJI[i]} Fuel {i}" for i in fuels[:len(embed.fields)]]
+    assert len(embed.fields) >= 5 and all("**181.0" in f.value and "**190.0" not in f.value for f in embed.fields)
+    assert "shortened" in embed.footer.text
+
+
+def test_normal_price_list_is_complete():
+    embed = price_list(5, [2, 12, 5], address="1 Some St")
+    assert len(embed.fields) == 3 and all(f.value.count("¢/L") == 5 for f in embed.fields)
+    assert "shortened" not in embed.footer.text
