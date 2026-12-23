@@ -188,6 +188,37 @@ def test_long_stretch_without_hike_is_suspended_even_across_gap():
     assert st.days_without_hike >= 80
 
 
+def quiet_days(n, first=START):
+    return [DayStat(first + timedelta(days=k), 166.0, 160.0, 400, 160.0) for k in range(n)]
+
+
+def quiet_since_hike(days):
+    """One restoration, then `days` flat days."""
+    return [DayStat(START - timedelta(days=1), 120.0, 112.0, 400, 160.0)] + quiet_days(days + 1)
+
+
+def test_suspended_without_two_hikes_in_the_data():
+    """Old restorations drop out of the 400-day window; the verdict must not flip to "low"."""
+    for stats, days in ((quiet_days(400), 399), (quiet_since_hike(300), 300)):
+        st = analysis.cycle_status(stats, stats[-1].day)
+        assert (st.phase, st.reason) == ("unclear", "suspended")
+        assert st.days_without_hike == days
+        assert st.typical_length is None  # shown to users, so never the fallback
+
+
+def test_one_recent_hike_is_not_suspended():
+    stats = quiet_since_hike(30)
+    st = analysis.cycle_status(stats, stats[-1].day)
+    assert st.days_since_hike == 30 and st.phase == "low"
+
+
+def test_quiet_stretch_without_hikes_ends_at_a_gap():
+    stats = quiet_days(50) + quiet_days(3, first=START + timedelta(days=80))
+    st = analysis.cycle_status(stats, stats[-1].day)
+    assert st.days_without_hike == 49 and st.days_since_hike is None
+    assert st.phase == "low"  # 49 days isn't long enough to call it
+
+
 def test_suspended_wins_over_volatile():
     stats = flat_stretch([160.0] * 80)
     last = stats[-1].day

@@ -37,6 +37,8 @@ VOLATILITY_RATIO = 0.33
 VOLATILITY_WINDOW_DAYS = 14
 # No restoration for this many typical cycle lengths = cycle suspended.
 SUSPENDED_FACTOR = 1.6
+# Brisbane's usual cycle length, used until two restorations have been seen.
+FALLBACK_LENGTH_DAYS = 42
 # Calibration uses up to this many recent complete cycles; needs at least MIN.
 CALIBRATION_CYCLES = 6
 MIN_CALIBRATION_CYCLES = 3
@@ -359,18 +361,16 @@ def cycle_status(
     if recent:
         st.typical_length = round(statistics.median(recent))
 
-    if hike_days:
-        # Days without a restoration that we actually observed. If collection
-        # has a hole since the last hike we may have missed later ones, so the
-        # stretch ends at the gap and "days since" is unknown.
-        after = [s.day for s in stats if s.day >= hike_days[-1]]
-        gap = next((a for a, b in zip(after, after[1:]) if (b - a).days > 3), None)
-        if gap is None:
-            st.last_hike = hike_days[-1]
-            st.days_since_hike = (today - st.last_hike).days
-            st.days_without_hike = st.days_since_hike
-        else:
-            st.days_without_hike = (gap - hike_days[-1]).days
+    # Days without a restoration that we actually observed, since the last one
+    # or since the data starts. If collection has a hole in that stretch we may
+    # have missed later ones, so it ends at the gap and "days since" is unknown.
+    start = hike_days[-1] if hike_days else stats[0].day
+    after = [s.day for s in stats if s.day >= start]
+    gap = next((a for a, b in zip(after, after[1:]) if (b - a).days > 3), None)
+    st.days_without_hike = ((gap or today) - start).days
+    if hike_days and gap is None:
+        st.last_hike = start
+        st.days_since_hike = st.days_without_hike
 
     if tgp_history:
         tgps = [v for d, v in tgp_history.items() if 0 <= (latest.day - d).days <= VOLATILITY_WINDOW_DAYS]
@@ -393,11 +393,7 @@ def cycle_status(
     buy = cal.buy_threshold
 
     volatile = st.wholesale_range is not None and st.wholesale_range > VOLATILITY_RATIO * cal.swing
-    suspended = (
-        st.typical_length is not None
-        and st.days_without_hike is not None
-        and st.days_without_hike > SUSPENDED_FACTOR * st.typical_length
-    )
+    suspended = st.days_without_hike > SUSPENDED_FACTOR * (st.typical_length or FALLBACK_LENGTH_DAYS)
 
     if hike_share >= early_warning_share or (
         st.days_since_hike is not None and st.days_since_hike <= 2
