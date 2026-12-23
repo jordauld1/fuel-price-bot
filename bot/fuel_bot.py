@@ -17,6 +17,7 @@ import asyncio
 import math
 import os
 import logging
+from collections import Counter
 from datetime import date, datetime, time, timezone, timedelta
 from time import monotonic
 
@@ -90,6 +91,7 @@ if os.environ.get("CYCLE_BUY_SLACK", "").strip():
     except ValueError:
         log.warning("CYCLE_BUY_SLACK isn't a number, using %s", analysis.BUY_SLACK)
 CYCLE_ALERTS = (os.environ.get("CYCLE_ALERTS", "").strip() or "true").lower() in ("1", "true", "yes")
+EARLY_ALERT_DAYS = 14  # at most one early hike alert in this many days
 DAILY_CHART_DAYS = _env_int("DAILY_CHART_DAYS", 90)  # 0 disables
 
 # Which wholesale series each fuel is measured against. E10 is sold off the
@@ -636,11 +638,64 @@ async def sync_reference_history() -> bool:
     return ok
 
 
+def leading_brands(site_ids: list[int], sites: list[dict]) -> str:
+    """The brands with the most of these stations, up to three, as "Shell, BP and
+    Caltex". One station is no sign of what its brand is doing, so those are left out."""
+    brand_of = {s["S"]: s.get("B") for s in sites}
+    counts = Counter(brand_of.get(i) for i in site_ids)
+    names = [ALL_BRANDS[b] for b, n in counts.most_common() if n > 1 and b in ALL_BRANDS]
+    names = [n for n in names if n != "Independent"][:3]  # unrelated stations, not a brand
+    return f"{', '.join(names[:-1])} and {names[-1]}" if len(names) > 1 else "".join(names)
+
+
+async def send_cycle_alert(
+    channel: discord.abc.Messageable, title: str, text: str, color: int, sites: list[dict], prices: list[dict]
+):
+    """Post an alert about the cycle, with the cheapest stations right now."""
+    embed = discord.Embed(title=title, description=text, color=color, timestamp=datetime.now(AEST))
+    best = find_best_prices(sites, prices, fuel_ids={CYCLE_FUEL_ID}, top_n=3)
+    for fuel_name, entries in best.items():
+        embed.add_field(
+            name=f"Cheapest {fuel_name} right now",
+            value="\n".join(
+                f"**{e['price']:.1f}¢** — {e['brand']}, {e['station']}{age_note(e['changed'])}"
+                for e in entries
+            ),
+            inline=False,
+        )
+    embed.set_footer(text=f"{CYCLE_FUELS.get(CYCLE_FUEL_ID, '')} cycle alert · {DEFAULT_REGION_NAME}")
+    await channel.send(embed=embed)
+
+
+async def maybe_send_early_alert(status: analysis.CycleStatus, sites: list[dict], prices: list[dict]):
+    """Post when a hike seems to be starting, at most once in EARLY_ALERT_DAYS.
+    `alerted_phase` is left alone, so the hike itself still gets announced."""
+    today = datetime.now(AEST).date()
+    last = await asyncio.to_thread(store.kv_get, "early_alert_on")
+    if last and (today - date.fromisoformat(last)).days < EARLY_ALERT_DAYS:
+        return
+    channel = bot.get_channel(DAILY_CHANNEL_ID)
+    if not channel:
+        return
+    brands = leading_brands(status.hike_sites, sites)
+    text = (
+        f"{status.hike_share:.0%} of stations have jumped in the last 24 hours"
+        f"{', led by ' + brands if brands else ''}. When this has happened before, most of the city "
+        "has usually followed within about a week. Filling up soon makes sense."
+    )
+    await send_cycle_alert(channel, "🟠 Early sign of a price hike", text, 0xF39C12, sites, prices)
+    await asyncio.to_thread(store.kv_set, "early_alert_on", today.isoformat())
+    log.info("Early hike alert sent")
+
+
 async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
-    """Post once when the cycle enters a buy window or a restoration starts."""
+    """Post once when the cycle enters a buy window or a restoration starts,
+    and when one looks to be on its way."""
     if not (CYCLE_ALERTS and DAILY_CHANNEL_ID):
         return
     status, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
+    if status.early_warning:
+        await maybe_send_early_alert(status, sites, prices)
     if status.phase == "unclear":
         # Silently re-arm, so the first real low or hike after a disrupted
         # stretch always gets announced. A missing wholesale price disrupts
@@ -655,25 +710,8 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
     channel = bot.get_channel(DAILY_CHANNEL_ID)
     if not channel:
         return
-
-    embed = discord.Embed(
-        title=f"{status.emoji} {status.headline}",
-        description=status.advice(),
-        color=0xD63031 if status.phase == "hike" else 0x00B894,
-        timestamp=datetime.now(AEST),
-    )
-    best = find_best_prices(sites, prices, fuel_ids={CYCLE_FUEL_ID}, top_n=3)
-    for fuel_name, entries in best.items():
-        embed.add_field(
-            name=f"Cheapest {fuel_name} right now",
-            value="\n".join(
-                f"**{e['price']:.1f}¢** — {e['brand']}, {e['station']}{age_note(e['changed'])}"
-                for e in entries
-            ),
-            inline=False,
-        )
-    embed.set_footer(text=f"{CYCLE_FUELS.get(CYCLE_FUEL_ID, '')} cycle alert · {DEFAULT_REGION_NAME}")
-    await channel.send(embed=embed)
+    color = 0xD63031 if status.phase == "hike" else 0x00B894
+    await send_cycle_alert(channel, f"{status.emoji} {status.headline}", status.advice(), color, sites, prices)
     await asyncio.to_thread(store.kv_set, "alerted_phase", status.phase)
     log.info("Cycle alert sent: %s", status.phase)
 

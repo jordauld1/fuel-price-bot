@@ -174,25 +174,83 @@ def test_fuel_cycle_answers_before_there_is_any_history():
     assert interaction.followup.send.call_args.kwargs["embed"].title == "❔ Not enough recent data yet"
 
 
-@pytest.mark.parametrize("reason, alerts", [("no-wholesale", 1), ("suspended", 2), ("volatile", 2)])
-def test_low_is_announced_again_only_after_a_disrupted_cycle(monkeypatch, reason, alerts):
+@pytest.fixture
+def alerts(monkeypatch):
+    """Runs the alert check for a given cycle status; returns the embeds it posted."""
     channel = SimpleNamespace(send=AsyncMock())
     monkeypatch.setattr(fuel_bot, "CYCLE_ALERTS", True)
     monkeypatch.setattr(fuel_bot, "DAILY_CHANNEL_ID", 1)
     monkeypatch.setattr(fuel_bot.bot, "get_channel", lambda channel_id: channel)
 
-    def check(phase, reason=""):
-        status = CycleStatus(phase, reason, latest=DayStat(NOW.date(), 192.0, 185.0, 400, 187.5))
-        monkeypatch.setattr(fuel_bot, "build_cycle", lambda fuel_id: (status, None))
-        asyncio.run(fuel_bot.maybe_send_cycle_alert([], []))
+    def check(phase, reason="", *, sites=(), prices=(), **status):
+        channel.send.reset_mock()
+        latest = DayStat(NOW.date(), 192.0, 185.0, 400, 187.5)
+        cycle = CycleStatus(phase, reason, latest=latest, **status)
+        monkeypatch.setattr(fuel_bot, "build_cycle", lambda fuel_id: (cycle, None))
+        asyncio.run(fuel_bot.maybe_send_cycle_alert(sites, prices))
+        return [call.kwargs["embed"] for call in channel.send.call_args_list]
 
-    check("low")
-    check("low")
-    assert channel.send.await_count == 1
-    check("unclear", reason)
-    assert channel.send.await_count == 1
-    check("low")
-    assert channel.send.await_count == alerts
+    return check
+
+
+@pytest.mark.parametrize("reason, again", [("no-wholesale", 0), ("suspended", 1), ("volatile", 1)])
+def test_low_is_announced_again_only_after_a_disrupted_cycle(alerts, reason, again):
+    assert len(alerts("low")) == 1
+    assert alerts("low") == []
+    assert alerts("unclear", reason) == []
+    assert len(alerts("low")) == again
+
+
+EARLY = {"early_warning": True, "hike_share": 0.07}
+
+
+def test_early_alert_posts_once_in_14_days_and_the_hike_still_posts(clock, alerts):
+    assert len(alerts("low")) == 1
+    (early,) = alerts("low", **EARLY)
+    assert early.title == "🟠 Early sign of a price hike" and early.description.startswith("7% of stations have")
+    for days in (0, 1, 13):
+        clock(NOW + timedelta(days=days))
+        assert alerts("low", **EARLY) == []  # also shows alerted_phase is still "low"
+    assert store.kv_get("alerted_phase") == "low"
+    clock(NOW + timedelta(days=14))
+    assert len(alerts("low", **EARLY)) == 1
+    (hike,) = alerts("hike", hike_share=0.12)
+    assert hike.title.startswith("🚨")
+
+
+@pytest.mark.parametrize("phase, reason", [
+    ("falling", ""), ("unknown", "no-trend"), ("unclear", "suspended"), ("unclear", "no-wholesale"),
+])
+def test_early_alert_posts_in_any_other_phase(clock, alerts, phase, reason):
+    assert alerts(phase, reason) == []
+    assert len(alerts(phase, reason, **EARLY)) == 1
+    assert store.kv_get("alerted_phase") == ("unclear" if reason == "suspended" else None)
+
+
+def test_early_alert_names_brands_and_the_cheapest_stations(clock, alerts, names):
+    brands = {1: 5, 2: 113, 3: 113, 4: 5, 5: 113, 6: 23}
+    sites = [station(s, brand=b, name=f"Station {s}") for s, b in brands.items()]
+    prices = [price(1, 199.9), price(6, 189.9)]
+    (embed,) = alerts("falling", sites=sites, prices=prices, hike_sites=[1, 2, 3, 4, 5, 6], **EARLY)
+    assert "in the last 24 hours, led by 7-Eleven and BP. When" in embed.description
+    (cheapest,) = embed.fields
+    assert cheapest.name == "Cheapest Unleaded right now"
+    assert cheapest.value.splitlines()[0] == "**189.9¢** — United, Station 6"
+
+
+@pytest.mark.parametrize("moved, text", [
+    ({}, ""),
+    ({5: 1, 23: 1}, ""),  # one station each
+    ({5: 2, 23: 1}, "BP"),
+    ({5: 2, 23: 3}, "United and BP"),
+    ({5: 2, 23: 3, 7: 4, 113: 5}, "7-Eleven, BP Connect and United"),
+    ({12: 9, 888: 9, None: 9, 23: 2}, "United"),  # not a brand, and two that can't be named
+])
+def test_leading_brands(names, moved, text):
+    fuel_bot.ALL_BRANDS[12] = "Independent"
+    brands = [b for b, n in moved.items() for _ in range(n)]
+    sites = [station(i, brand=b) for i, b in enumerate(brands)]
+    assert fuel_bot.leading_brands(range(len(brands)), sites) == text
 
 
 def http_error(status):
