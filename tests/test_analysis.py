@@ -323,6 +323,38 @@ def test_no_early_warning_within_10_days_after_a_hike():
     assert early == [False] * 10 + [True] * 3
 
 
+def ranked_margin(lower, higher):
+    """A day whose margin is above `lower` of the days before it and below `higher` of them."""
+    margins = [5.0] * lower + [20.0] * higher + [10.0]
+    return [DayStat(START + timedelta(days=k), 160.0 + m, 155.0 + m, 400, 160.0) for k, m in enumerate(margins)]
+
+
+@pytest.mark.parametrize("lower, higher, outlook", [
+    (72, 18, "easing"), (71, 19, None), (45, 45, None), (19, 71, None), (18, 72, "rising"),
+    (48, 12, "easing"), (12, 48, "rising"),  # 60 days
+    (59, 0, None), (0, 59, None),  # 59 days
+])
+def test_outlook_ranks_the_margin_among_the_last_90_days(lower, higher, outlook):
+    stats = ranked_margin(lower, higher)
+    assert analysis.price_outlook(stats) == outlook
+    # Days further back don't count.
+    older = [DayStat(START - timedelta(days=k), 170.0 + k, 160.0, 400, 160.0) for k in range(20, 0, -1)]
+    if lower + higher == 90:
+        assert analysis.price_outlook(older + stats) == outlook
+    stats[-1].tgp = None
+    assert analysis.price_outlook(stats) is None
+
+
+def test_outlook_is_only_given_when_there_is_no_cycle():
+    low = flat_stretch([160.0] * 5)
+    assert analysis.price_outlook(low) == "rising"
+    assert analysis.cycle_status(low, low[-1].day).outlook is None
+    quiet = quiet_days(200)
+    quiet[-1].median += 5
+    st = analysis.cycle_status(quiet, quiet[-1].day)
+    assert (st.phase, st.outlook) == ("unclear", "easing")
+
+
 def test_gap_after_a_hike_does_not_let_an_early_warning_through():
     stats = synthetic_cycle(n_cycles=3, length=40)[:89]
     del stats[82:87]  # hike on day 80, nothing on days 82-86
