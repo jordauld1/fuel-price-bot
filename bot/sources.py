@@ -41,6 +41,10 @@ CSV_FUELS = {
     "e85": 19,
 }
 
+# Prices outside this range (c/L) aren't real. The fuel API, for one, sends
+# 999.9 for a fuel that's unavailable.
+MIN_CENTS, MAX_CENTS = 50, 600
+
 AEST_OFFSET = timedelta(hours=10)
 _MONTHS = {m.lower(): i for i, m in enumerate(calendar.month_name) if m}
 _TS_FORMATS = ("%d/%m/%Y %H:%M", "%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S")
@@ -110,7 +114,7 @@ def parse_month_csv(path: str, sites: set[int]) -> list[tuple[int, int, str, flo
                 cents = float(row[10]) / 10
             except ValueError:
                 continue
-            if ts is None or not 50 <= cents <= 600:
+            if ts is None or not MIN_CENTS <= cents <= MAX_CENTS:
                 continue
             rows.append((site, fuel, utc_to_local(ts), cents))
     return rows
@@ -234,7 +238,7 @@ def parse_tgp_page(page: str, city: str = "Brisbane") -> list[tuple[str, str, fl
                     cents = float(cell)
                 except ValueError:
                     continue
-                if d is not None and 50 <= cents <= 600:
+                if d is not None and MIN_CENTS <= cents <= MAX_CENTS:
                     out.append((d.isoformat(), products[0], cents))
     return out
 

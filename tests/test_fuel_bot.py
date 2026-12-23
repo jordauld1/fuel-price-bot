@@ -301,3 +301,19 @@ def test_failed_sync_is_retried_soon_then_less_often(monkeypatch):
         waits.append(fuel_bot.history_sync_loop.minutes)
         assert snapshots.starts == 1  # from the first attempt on, even a failed one
     assert waits == [30, 60, 120, 240, 480, 720, 720, 720, 30]
+
+
+def station(site_id, brand=5, name="Station", address="1 Some St"):
+    return {"S": site_id, "B": brand, "N": name, "A": address}
+
+
+def price(site_id, cents, fuel=2, changed="2026-10-07T01:00:00"):
+    return {"SiteId": site_id, "FuelId": fuel, "Price": cents * 10, "TransactionDateUtc": changed}
+
+
+def test_only_real_prices_are_listed():
+    sites = [station(s) for s in range(1, 6)]
+    prices = [price(1, 999.9), price(2, 189.9), price(3, 0.1), price(4, 600), price(5, 50)]
+    (entries,) = fuel_bot.find_best_prices(sites, prices, top_n=5).values()
+    assert [e["price"] for e in entries] == [50, 189.9, 600]
+    assert fuel_bot.find_best_prices(sites, [price(1, 999.9)]) == {}

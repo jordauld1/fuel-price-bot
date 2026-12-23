@@ -292,7 +292,7 @@ def find_best_prices(
             continue
 
         price_cents = p["Price"] / 10.0
-        if price_cents < 50:  # skip bad data
+        if not sources.MIN_CENTS <= price_cents <= sources.MAX_CENTS:
             continue
 
         fuel_name = ALL_FUEL_TYPES.get(p["FuelId"], f"Fuel {p['FuelId']}")
@@ -500,7 +500,7 @@ async def record_snapshot(sites: list[dict], prices: list[dict]):
         except (KeyError, ValueError):
             continue
         cents = p["Price"] / 10.0
-        if 50 <= cents <= 600:
+        if sources.MIN_CENTS <= cents <= sources.MAX_CENTS:
             change_rows.append((p["SiteId"], p["FuelId"], sources.utc_to_local(ts), cents))
     await asyncio.to_thread(store.upsert_sites, site_rows)
     added = await asyncio.to_thread(store.add_changes, change_rows, "api")
