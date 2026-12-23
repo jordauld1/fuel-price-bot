@@ -206,6 +206,24 @@ def test_suspended_without_two_hikes_in_the_data():
         assert st.typical_length is None  # shown to users, so never the fallback
 
 
+def test_suspended_says_plus_only_when_the_count_is_not_exact():
+    for stats, text in ((quiet_since_hike(300), "for 300 days"), (quiet_days(400), "for 399+ days")):
+        assert text in analysis.cycle_status(stats, stats[-1].day).advice()
+
+
+def test_low_says_when_a_restoration_is_overdue():
+    on_time = synthetic_cycle(n_cycles=4, length=40)
+    for s in on_time[-5:]:  # flat at the bottom on day 39 of a 40-day cycle
+        s.median = 165.0
+    overdue = flat_stretch([160.0] * 5)
+    for stats, text in (
+        (on_time, "usually follows within days"),
+        (overdue, "overdue: a typical cycle is ~40 days and this is day 44"),
+    ):
+        st = analysis.cycle_status(stats, stats[-1].day)
+        assert st.phase == "low" and text in st.advice()
+
+
 def test_one_recent_hike_is_not_suspended():
     stats = quiet_since_hike(30)
     st = analysis.cycle_status(stats, stats[-1].day)

@@ -901,12 +901,12 @@ async def fuel_cycle_command(
                 value=", ".join(f"{n}d" for n in st.cycle_lengths[-5:]),
                 inline=True,
             )
-        cal = st.calibration
-        basis = f"learned from last {cal.cycles} cycles" if cal and cal.cycles else "default until cycles are observed"
-        embed.set_footer(
-            text=f"{CYCLE_FUELS[fuel_id]} · {DEFAULT_REGION_NAME} · buy zone = wholesale + "
-            f"{st.buy_threshold:.1f}¢ ({basis})"
-        )
+        footer = f"{CYCLE_FUELS[fuel_id]} · {DEFAULT_REGION_NAME}"
+        if st.buy_threshold is not None:
+            cycles = st.calibration.cycles
+            basis = f"learned from last {cycles} cycles" if cycles else "default until cycles are observed"
+            footer += f" · buy zone = wholesale + {st.buy_threshold:.1f}¢ ({basis})"
+        embed.set_footer(text=footer)
         if chart:
             embed.set_image(url="attachment://chart.png")
             await interaction.followup.send(embed=embed, file=chart_file(chart))

@@ -243,7 +243,10 @@ class CycleStatus:
 
     @property
     def buy_threshold(self) -> float | None:
-        return self.calibration.buy_threshold if self.calibration else None
+        """Top of the buy zone, as a margin. None when there's no cycle to judge it by."""
+        if self.calibration is None or self.phase == "unclear":
+            return None
+        return self.calibration.buy_threshold
 
     @property
     def tgp_stale(self) -> bool:
@@ -286,10 +289,14 @@ class CycleStatus:
                 f"raised yet are your best bet — cheapest 10% are at or below {s.p10:.1f}¢."
             )
         if self.phase == "low":
-            return (
-                f"Median {s.median:.1f}¢ is only {mtxt}, around where past cycles bottomed. "
-                f"A restoration usually follows within days."
-            )
+            if self.typical_length and (self.days_since_hike or 0) > self.typical_length:
+                expect = (
+                    f"A restoration is overdue: a typical cycle is ~{self.typical_length} days "
+                    f"and this is day {self.days_since_hike}."
+                )
+            else:
+                expect = "A restoration usually follows within days."
+            return f"Median {s.median:.1f}¢ is only {mtxt}, around where past cycles bottomed. {expect}"
         if self.phase == "falling":
             when = f" Likely low in ~{self.est_low_in_days} days." if self.est_low_in_days else ""
             rate = (
@@ -310,7 +317,9 @@ class CycleStatus:
                     f"so the usual cycle signals aren't reliable."
                 )
             else:
-                why = f"No restoration seen for {self.days_without_hike}+ days — prices are tracking wholesale."
+                # Exact only if we've watched without a break since the last one.
+                plus = "+" if self.days_since_hike is None else ""
+                why = f"No restoration seen for {self.days_without_hike}{plus} days — prices are tracking wholesale."
             return f"{why} Median {s.median:.1f}¢ ({mtxt}); buy as needed."
         if self.reason == "no-trend":
             return (

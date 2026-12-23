@@ -1,7 +1,10 @@
 """Tests for the bot's own logic (no network, no Discord)."""
 
 import asyncio
+import io
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -73,3 +76,41 @@ def test_24h_share_counts_once_watching_for_24h(clock):
 def test_site_refresh_is_not_a_snapshot():
     asyncio.run(fuel_bot.record_snapshot([{"S": 1, "N": "Somewhere"}], []))
     assert store.observing_since() is None
+
+
+def fake_interaction():
+    return SimpleNamespace(
+        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock())
+    )
+
+
+@pytest.mark.parametrize("quiet_days, phase", [(30, "low"), (100, "unclear")])
+def test_buy_zone_is_shown_only_when_there_is_a_cycle(clock, monkeypatch, quiet_days, phase):
+    days = [NOW.date() - timedelta(days=k) for k in range(quiet_days)]
+    store.add_changes([(s, 2, f"{d} 00:10", 192.0) for s in SITES for d in days], "csv")
+    store.mark_coverage(days, "csv")
+    store.upsert_tgp([(d.isoformat(), "ULP", 190.0) for d in days])
+    assert fuel_bot.build_cycle(2)[0].phase == phase
+
+    zones = []
+
+    def render(stats, *, buy_margin=None, **kwargs):
+        zones.append(buy_margin)
+        return io.BytesIO(b"png")
+
+    monkeypatch.setattr(fuel_bot.charts, "render", render)
+    cycle, chart = fake_interaction(), fake_interaction()
+    asyncio.run(fuel_bot.fuel_cycle_command.callback(cycle))
+    asyncio.run(fuel_bot.fuel_chart_command.callback(chart))
+    footer = cycle.followup.send.call_args.kwargs["embed"].footer.text
+    assert len(zones) == 2
+    if phase == "low":
+        assert None not in zones and "buy zone" in footer
+    else:
+        assert zones == [None, None] and "buy zone" not in footer
+
+
+def test_fuel_cycle_answers_before_there_is_any_history():
+    interaction = fake_interaction()
+    asyncio.run(fuel_bot.fuel_cycle_command.callback(interaction))
+    assert interaction.followup.send.call_args.kwargs["embed"].title == "❔ Not enough recent data yet"
