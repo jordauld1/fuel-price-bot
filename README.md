@@ -2,50 +2,54 @@
 
 [![CI](https://github.com/jordauld1/fuel-price-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/jordauld1/fuel-price-bot/actions/workflows/ci.yml)
 
-Discord bot for daily fuel alerts and on-demand slash commands, powered by the Queensland Government's Fuel Price Reporting API. It also tracks Brisbane's petrol price cycle and tells you when it's a good time to fill up.
+A Discord bot that finds the cheapest fuel in Queensland, using the Queensland Government's fuel price API. It also follows Brisbane's petrol price cycle and tells you when it's a good time to fill up.
 
-![Unleaded price cycle chart](docs/unleaded-cycle.png)
+![Unleaded in Brisbane over a year: median, cheapest 10% and wholesale price](docs/unleaded-cycle.png)
+
+*Unleaded in Brisbane, December 2025 to December 2026: two normal cycles, then prices that mostly followed wholesale.*
 
 ## Status
 
-The supported deployment path in this repo is the Discord bot.
-
-An older n8n workflow template is still included as a reference, but it is not the primary setup. In your self-hosted n8n instance, `$env` expressions were blocked by `N8N_BLOCK_ENV_ACCESS_IN_NODE`, so the scheduled alert was moved into the bot instead.
+The Discord bot is the supported way to use this repo. An older n8n workflow is kept for reference only.
 
 ## Features
 
-- Daily scheduled alert posted by the bot to a Discord channel, with a price-cycle verdict and chart
-- **Price-cycle tracking**: detects restorations (price hikes) and the bottom of the cycle, and posts an alert when it's a good time to buy or when a hike starts
-- **Price history charts** for any fuel type, built from 18 months of QLD open data plus live snapshots
-- On-demand slash commands for region, fuel type, and brand filtering
-- Major-brand filtering by default, with option to include all brands
-- Docker-based deployment
+- **Daily post** in a Discord channel: the cheapest major-brand station for each fuel, where the price cycle is, and a chart
+- **Cycle alerts**: near the bottom of the cycle, at an early sign of a price hike, and when a hike starts
+- **Slash commands** to search by region, suburb, brand and fuel type
+- **Price history charts** from 18 months of Queensland open data plus the bot's own live snapshots
+- Prices that haven't changed for over 30 days say so, and stations that are out of a fuel are left out
+- Runs in Docker, with a health check
 
 ## Slash Commands
 
-| Command | Description |
-|---------|-------------|
-| `/fuel` | Best prices for the default region, major brands, top 3 per type |
-| `/fuel region:Cairns` | Prices for a different QLD region |
-| `/fuel brands:All` | Include all brands instead of majors only |
-| `/fuel fuel_type:Diesel` | Filter to a specific fuel type |
-| `/fuel top:1` | Show only the single cheapest result per type |
-| `/fuel-search brand:BP` | Search cheapest fuel at a specific brand |
-| `/fuel-regions` | List available QLD regions |
-| `/fuel-types` | List available fuel types |
-| `/fuel-brands` | List all brands, with majors marked |
-| `/fuel-cycle` | Where we are in the price cycle and whether to buy now, with chart |
-| `/fuel-chart fuel_type:Diesel days:365` | Price history chart (14–540 days) |
-| `/fuel-now` | Trigger the daily alert immediately in the current channel |
+| Command | What it does |
+|---------|--------------|
+| `/fuel` | Cheapest 3 stations for each fuel in the default region, major brands only |
+| `/fuel region:Cairns` | The same for another Queensland region |
+| `/fuel brands:All brands` | Every brand, not just the major ones |
+| `/fuel fuel_type:Diesel` | One fuel only |
+| `/fuel top:1` | Number of stations for each fuel, 1–5 |
+| `/fuel-search brand:BP` | Cheapest stations of one brand |
+| `/fuel-near suburb:Paddington` | Cheapest 5 stations within 5 km of a suburb, compared with the region's median. Options: `fuel_type`, `radius` (1–25 km) |
+| `/fuel-cycle` | Where Unleaded or E10 is in the price cycle, whether to buy now, and a chart |
+| `/fuel-chart fuel_type:Diesel days:365` | Price history chart for petrol or diesel, 14–540 days |
+| `/fuel-now` | Posts the daily message in the current channel now |
+| `/fuel-regions` | Lists the regions |
+| `/fuel-types` | Lists the fuel types |
+| `/fuel-brands` | Lists the brands, with the major ones marked |
 
-All options can be combined, for example `/fuel region:Townsville fuel_type:Diesel brands:All top:5`.
+- Options can be combined: `/fuel region:Townsville fuel_type:Diesel brands:All brands top:5`.
+- For a region, suburb, brand or fuel type, pick a suggestion or type the name. Part of a name is enough if only one matches.
+- `/fuel-near`, `/fuel-cycle` and `/fuel-chart` cover the default region only.
+- Each person can use `/fuel`, `/fuel-search`, `/fuel-near`, `/fuel-cycle` and `/fuel-chart` 5 times a minute each. `/fuel-now` works once every 5 minutes in a channel.
 
 ## Bot Flow
 
 ```text
 Discord slash command or daily schedule
-  -> fetch station details from QLD Fuel Prices API
-  -> fetch current prices
+  -> fetch station details and current prices from the fuel price API
+     (commands reuse them for up to 5 minutes)
   -> filter by region / brands / fuel type
   -> sort cheapest stations per fuel type
   -> send Discord embed
@@ -53,76 +57,116 @@ Discord slash command or daily schedule
 
 ## How the Cycle Detection Works
 
-Brisbane unleaded runs a retail price cycle: prices jump 40–50 c/L over a day or two (a *restoration*), then slide back down over five or six weeks, then jump again. Diesel mostly just follows wholesale.
+Unleaded in Brisbane normally moves in a cycle. The price jumps, slides back down over several weeks, then jumps again. That jump is what the bot calls a **price hike**. From July 2025 to February 2026 there were seven, of 44–57¢ each, 34 to 45 days apart. A hike doesn't reach every station at once: those took six to nine days to spread from the first 10% of stations to half of them. Diesel mostly just follows wholesale.
 
-Raw prices are a poor guide to "is this the bottom?" because the whole cycle moves with wholesale costs: in 2026 the floor moved from about 155¢ to 240¢. So the bot measures the **margin**: the median Brisbane street price minus the [terminal gate price](https://www.aip.com.au/historical-ulp-and-diesel-tgp-data) (TGP), the daily wholesale price published by the Australian Institute of Petroleum.
+The price alone is a poor guide to "is this the bottom?", because the whole cycle moves with wholesale. In 2026 wholesale went from 152¢ in February to 249¢ in March, and down to 148¢ in June. So the bot looks at the **margin**: the median price in Brisbane minus the [terminal gate price](https://www.aip.com.au/pricing/terminal-gate-prices) (TGP), the wholesale price that the Australian Institute of Petroleum (AIP) publishes each weekday.
 
-No threshold is a fixed number of cents, since a fixed number would drift out of date with inflation or a changing market. Each one is either a share of the price level or **calibrated from the last six cycles in the data**:
+No threshold is a fixed number of cents, because that would go out of date as prices change. Each is a share of the price, or is learned from up to six recent cycles in the data:
 
-- **Typical trough** and **typical swing**: the median lowest margin and peak-to-trough swing of recent cycles (in 2025 about +4¢ and 47¢)
-- **Buy zone**: typical trough + 12% of the typical swing (about wholesale + 9¢ in 2025)
-- **Restoration**: the margin jumps by 6% of the wholesale price within 3 days
-- **Unsettled wholesale**: wholesale's 14-day range is more than a third of the typical swing
-- **Suspended cycle**: no restoration for more than 1.6× the typical cycle length
+- **Typical low** and **typical swing**: the lowest margin in a cycle, and the drop from its highest to its lowest margin. At the end of 2025 they were about 5¢ and 44¢.
+- **Buy zone**: the typical low plus 12% of the typical swing. At the end of 2025 that was up to 10¢ over wholesale.
+- **Price hike**: the margin rises by at least 6% of the wholesale price within 3 days.
+- **Unsettled wholesale**: over 14 days, wholesale moves by more than a third of the typical swing.
+- **No recent hike**: nothing for more than 1.6 times the typical cycle length.
 
-| Phase | Rule | What the bot says |
+The first phase in this table that fits is the one the bot reports:
+
+| Phase | When | What the bot says |
 |-------|------|-------------------|
-| 🚨 Hike | ≥10% of stations up 6%+ in 24h, or a restoration in the last 2 days | Fill up now at a station that hasn't raised yet |
-| ⚪ No regular cycle | Wholesale unsettled, or cycle suspended | States the margin, no buy/wait call |
-| ❔ Learning | Fewer than 3 recent days of data, so the trend is unknown | States the margin, no buy/wait call |
-| 🟢 Low | Margin in the buy zone and no longer falling | Good time to buy; a hike usually follows within days |
-| 🟡 Falling | Anything else | Wait if you can, with an estimate of days to the low |
+| 🚨 Hike | At least 10% of stations went up 6% or more in 24 hours, or there was a price hike in the last 2 days | Fill up now, at a station that hasn't gone up yet |
+| ⚪ No regular cycle | No recent hike, or unsettled wholesale | Why, how prices compare with wholesale, and which way they may go if that's clear |
+| ⚪ Can't read the cycle | No wholesale price for over a week | Today's prices only |
+| ❔ Still learning | Fewer than 3 days of recent prices | Today's prices only |
+| 🟢 Low | The margin is in the buy zone and no longer falling | Good time to buy |
+| 🟡 Falling | Anything else | Wait if you can, with an estimate of the days left |
 
-The bot posts a channel alert once each time the cycle enters the **Low** or **Hike** phase, and the daily alert always includes the current phase. If the wholesale figure is more than a few days old, the message says so.
+With no regular cycle, the bot compares today's margin with the last 90 days. If it's among the highest fifth, prices have usually fallen next; among the lowest fifth, they have usually risen.
 
-**Backtest (Brisbane ULP, May 2025 – Aug 2026).** The bot's own rules were replayed day by day.
+### Alerts
 
-- **Normal market (May 2025 – Feb 2026):** 0 of 304 days were classed as "no regular cycle". The first "Low" signal of each of 7 cycles came within 0–5¢ of that cycle's lowest median price (exactly at it in 5), 2–13 days before the next restoration.
-- **War-disrupted market (Mar – Aug 2026):** 118 of 185 days were classed as "no regular cycle". The one earlier false buy signal (March 2026, when a wholesale spike squeezed margins) no longer fires. When the cycle briefly returned in May, the bot made normal calls again.
-- **Sensitivity:** a hike threshold of 4% picks up wholesale moves as false restorations, and 9% misses real ones; 6% sits between. Buy slack of 0.12–0.18 gives the same results, while 0.06 misses half the lows. The volatility and suspension settings change how much of 2026 is flagged, but none of the variants flagged a single normal day.
+The daily post always says which phase it is. The bot also posts an alert, once each time, when one of these starts:
 
-These are heuristics, not forecasts. They can't predict which way wholesale moves next.
+- 🟢 **Low**: a good time to buy.
+- 🟠 **Early sign of a price hike**: 5% of stations went up 6% or more in 24 hours. At most once in 14 days.
+- 🚨 **Hike**: the hike phase has started. If prices went from falling straight to a hike, with no low in between, the bot waits until the median has jumped too.
+
+After a hike alert there are no more alerts for 10 days. While a hike spreads, the number of stations going up can keep crossing the 10% mark, and the bot would otherwise keep changing its mind.
+
+Comparing with 24 hours ago takes 24 hours of watching. So a new bot gives no early warning on its first day. The same goes for the first day after it was off for more than 12 hours.
+
+### How well it has worked
+
+The bot's own rules were replayed on Brisbane unleaded, using only the wholesale prices known on each day. The thresholds were chosen with the same data, so this isn't an independent test.
+
+**Can it tell when there is no cycle?**
+
+- May 2025 to February 2026, a normal market: 0 of 304 days were called "no regular cycle".
+- March to August 2026, a disrupted market: 117 of 184 days were.
+- 1 September to 23 December 2026: every day was. The last real hike was on 16 May 2026.
+
+**Were the alerts right?** From 20 May 2025 to 23 December 2026, checking every half hour:
+
+| Alert | Posted | What happened next |
+|-------|--------|--------------------|
+| 🟢 Low | 10 | 8 were followed by a price hike 2–13 days later. The two after the last hike weren't. After the one on 14 June 2026, the median fell another 16¢ in about two weeks, so it was too early. After the one on 15 July, it climbed 19¢ in ten days along with wholesale, with no sudden jump. |
+| 🟠 Early sign | 11 | 8 came 5–9 days before a price hike. After the other 3, the median rose 11–20¢ within 10 days. |
+| 🚨 Hike | 10 | 8 were real price hikes, and none was missed. The one on 31 March 2026 was wrong: wholesale had dropped, which looks the same in the margin, and the median fell 26¢ the next day. After the one on 1 July 2026, the median rose 12¢ in ten days, but without a sudden jump. |
+
+**Which way will prices go with no cycle?** In 2026 the bot's hint was right 9 times out of 11, comparing the median 14 days later. That's a small sample.
+
+These are rules of thumb, not forecasts. They can't tell where wholesale goes next.
 
 ### Data sources
 
-- **Live prices**: snapshotted every 30 minutes from the Fuel Price Reporting API and stored as a change log in SQLite (`data/fuel.db`)
-- **History**: on first start the bot backfills `HISTORY_MONTHS` of monthly change logs from [QLD open data](https://www.data.qld.gov.au/dataset/fuel-price-reporting-2026), then checks twice a day for newly published months. These are published about a month behind, so recent gaps fill in automatically.
-- **Wholesale**: AIP's daily Brisbane TGP spreadsheet, refreshed twice a day
-
-History, charts and cycle analysis cover the default region only.
+- **Live prices**: fetched every 30 minutes from the fuel price API. Changes are stored in SQLite, in `data/fuel.db`.
+- **History**: on first start the bot fetches 18 months of [Queensland open data](https://www.data.qld.gov.au/dataset/fuel-price-reporting-2026), and then looks for a new month twice a day. A month is published a few days to several weeks after it ends, so a recent gap in the chart fills itself later.
+- **Wholesale**: AIP's [daily table](https://www.aip.com.au/pricing/terminal-gate-prices) of the last few days, and its weekly [spreadsheet](https://www.aip.com.au/historical-ulp-and-diesel-tgp-data) with the full history. Both are checked twice a day. The bot always uses Brisbane's wholesale price, whatever your default region is. Premium 95 and 98 have no wholesale line.
 
 ## Setup
 
-### 1. Register for the QLD Fuel Price API
+You need a computer that stays on, with Git and Docker (including Docker Compose).
 
-1. Go to [fuelpricesqld.com.au](https://fuelpricesqld.com.au/)
-2. Open the sign-up flow for publishers and data consumers
+```bash
+git clone https://github.com/jordauld1/fuel-price-bot.git
+cd fuel-price-bot
+```
+
+### 1. Register for the Fuel Price API
+
+It's free.
+
+1. Go to [fuelpricesqld.com.au](https://www.fuelpricesqld.com.au/)
+2. Open the sign-up for publishers and data consumers
 3. Register as a data consumer
-4. Accept the terms and fuel price data licence
-5. Copy the subscriber token from the confirmation email
+4. Accept the terms and the fuel price data licence
+5. Copy the token from the email you get
 
 ### 2. Create a Discord Bot
 
 1. Go to [discord.com/developers/applications](https://discord.com/developers/applications)
 2. Create a new application
-3. In the Bot tab, create or reset the bot token
-4. In OAuth2 URL Generator, select `bot` and `applications.commands`
-5. Grant at least `Send Messages`, `Embed Links`, and `Use Slash Commands`
-6. Open the generated URL and invite the bot to your server
+3. In the Bot tab, create or reset the bot token, and copy it
+4. In the OAuth2 URL Generator, select `bot` and `applications.commands`
+5. Select the permissions `View Channels`, `Send Messages`, `Embed Links` and `Attach Files` (for the charts)
+6. Open the URL it gives you, and invite the bot to your server
 
-### 3. Find the Target Channel ID
+The bot needs none of the privileged intents.
 
-1. In Discord, enable Developer Mode
-2. Right-click the channel where the daily alert should be posted
+### 3. Find the Channel ID
+
+1. In Discord, turn on Developer Mode in the advanced settings
+2. Right-click the channel for the daily post and the alerts
 3. Copy the channel ID
 
-### 4. Configure Environment Variables
+If the channel is private, give the bot access to it.
+
+### 4. Configure the Bot
 
 ```bash
 cp .env.example .env
 ```
 
-Fill in at least:
+Fill in these three in `.env`:
 
 ```bash
 FPQ_SUBSCRIBER_TOKEN=your-api-token
@@ -130,75 +174,110 @@ DISCORD_BOT_TOKEN=your-bot-token
 DISCORD_CHANNEL_ID=your-discord-channel-id
 ```
 
-Optional values:
+The bot can't work without the two tokens. If `DISCORD_CHANNEL_ID` is blank, there are no daily posts or alerts, only slash commands. Any other setting can be left blank, which gives its default. They are all explained in [`.env.example`](.env.example).
+
+Keep `.env` to yourself. Git already ignores it.
+
+### 5. Choose Another Region (optional)
+
+The default region is Brisbane. To find the ID of another one, run this and look for its name at `GeoRegionLevel` 2:
 
 ```bash
-FPQ_GEO_REGION_LEVEL=2
-FPQ_GEO_REGION_ID=1
-FPQ_DEFAULT_REGION_NAME=Brisbane
-DAILY_ALERT_HOUR=7
-```
-
-Cycle tracking options (`SNAPSHOT_MINUTES`, `HISTORY_MONTHS`, `CYCLE_FUEL_ID`, `CYCLE_BUY_SLACK`, `CYCLE_ALERTS`, `DAILY_CHART_DAYS`) are documented in `.env.example`.
-
-### 5. Discover Available Regions, Brands, and Fuel Types
-
-```bash
-chmod +x scripts/discover-api.sh
 ./scripts/discover-api.sh
 ```
 
-Use the output to confirm the right region ID and inspect the API payload shape.
+It needs `curl` and `python3`. Then set `FPQ_GEO_REGION_ID` and `FPQ_DEFAULT_REGION_NAME` in `.env`.
+
+The cycle rules have only been checked for Brisbane. If you change the region later, start again with an empty `data` folder, because the history isn't kept apart by region.
 
 ### 6. Start the Bot
 
 ```bash
+mkdir data
 docker compose up -d --build
 ```
 
-Price history is stored in `./data/`, which is mounted into the container. The first start downloads about 250 MB of open-data CSVs to build history, which takes under a minute.
+- Create `data` yourself, as shown. Otherwise Docker creates it as root, and the bot can't write to it.
+- On Linux, run `id`. If your user or group number isn't 1000, set `UID` and `GID` at the end of `.env`.
+- The first start downloads about 200 MB of open data. Allow a few minutes before the first snapshot.
 
-### 7. Verify It
+### 7. Check That It Works
 
-- Check the container logs with `docker logs fuel-price-bot`
-- Run `/fuel-now` in Discord for an immediate test
-- Wait for the scheduled daily post at the configured hour
+- `docker logs fuel-price-bot` should show `Bot ready as ...`, and later `Snapshot: ... prices`.
+- Run `/fuel-now` in Discord. If the slash commands aren't there yet, restart Discord.
+- `docker ps` should show the container as `healthy` once the first snapshot is stored. It turns `unhealthy` when there has been no snapshot for 2 hours. Docker only shows this; it doesn't restart the bot.
 
-Global slash commands can take time to propagate in Discord. If a newly added command does not appear immediately, Discord can take up to about an hour to show it.
+At first the bot may say that it's still learning the current trend. That takes 3 days of live prices.
 
 ## Configuration Notes
 
-- `DISCORD_CHANNEL_ID` controls where the scheduled daily alert is posted
-- `DAILY_ALERT_HOUR` is interpreted in Australia/Brisbane time
-- `FPQ_GEO_REGION_LEVEL`, `FPQ_GEO_REGION_ID`, and `FPQ_DEFAULT_REGION_NAME` control the default region for `/fuel` and the daily post
+- `DAILY_ALERT_HOUR` is in Brisbane time.
+- `SNAPSHOT_MINUTES` can't be less than 5, to go easy on the API. If you set it above 40, the health check allows three times that instead of 2 hours.
+- `CYCLE_ALERTS=false` turns off all three alerts, but not the daily post.
+- `FUEL_DB_PATH` is where the database is. The Docker image sets it, so you only need it to run the bot without Docker.
+
+## Updating
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+A database made before December 2026 also has every repeated price in it. To shrink it once, run `docker compose stop`, make a copy of `data`, run the command below, and then `docker compose up -d`:
+
+```bash
+docker compose run --rm fuel-bot python -c "import store; print(store.compact())"
+```
+
+## Development
+
+The tests need Python 3.12, but no tokens or network:
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q tests
+```
+
+`bot/requirements.txt` has the exact version of every package, and is made from `bot/requirements.in`. To update it, use Python 3.12 and run:
+
+```bash
+pip install pip-tools
+pip-compile --upgrade --strip-extras bot/requirements.in
+```
 
 ## Legacy n8n Template
 
-`n8n-workflow-fuel-alerts.json` is kept as an archived template.
-
-- It is no longer the recommended deployment path
-- The original `$env` expressions were removed so the file does not immediately fail on n8n instances that block environment access
-- If you still want to use it, import it and replace the placeholder token, webhook URL, and region values manually inside n8n
+`n8n-workflow-fuel-alerts.json` is an old workflow that only sends the daily price list, and it's no longer maintained.
+Many n8n servers block environment variables in workflows, so it has placeholders instead.
+To use it, import it and replace the token, webhook URL and region in n8n.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `bot/fuel_bot.py` | Discord bot with slash commands and daily scheduling |
-| `bot/analysis.py` | Price-cycle detection (pure functions) |
-| `bot/store.py` | SQLite price history |
-| `bot/sources.py` | QLD open-data backfill and AIP wholesale prices |
-| `bot/charts.py` | Chart rendering |
-| `tests/` | Unit tests for the cycle analysis |
-| `bot/Dockerfile` | Docker image for the bot |
-| `bot/requirements.txt` | Python dependencies |
-| `docker-compose.yml` | Docker Compose for the bot |
-| `scripts/discover-api.sh` | API discovery helper |
-| `.env.example` | Template for bot configuration |
-| `n8n-workflow-fuel-alerts.json` | Archived n8n reference template |
-| `.gitignore` | Excludes local secrets |
-| `README.md` | Project documentation |
+| `bot/fuel_bot.py` | The Discord bot: commands, daily post and alerts |
+| `bot/analysis.py` | Price cycle detection |
+| `bot/nearby.py` | Finding stations around a suburb |
+| `bot/store.py` | Price history in SQLite |
+| `bot/sources.py` | Fetching Queensland open data and AIP wholesale prices |
+| `bot/charts.py` | Drawing the charts |
+| `bot/healthcheck.py` | The container's health check |
+| `bot/Dockerfile` | Docker image |
+| `bot/requirements.in`, `bot/requirements.txt` | Python packages: the ones used directly, and exact versions of all |
+| `requirements-dev.txt` | What the tests need |
+| `tests/` | Tests |
+| `docker-compose.yml` | Runs the bot |
+| `.env.example` | Settings, with explanations |
+| `scripts/discover-api.sh` | Lists the API's regions, brands and fuel types |
+| `.github/` | Automatic tests and update suggestions |
+| `n8n-workflow-fuel-alerts.json` | Old n8n workflow, for reference |
 
-## Data Source
+## Licence and Data
 
-All fuel price data comes from the [Queensland Government Fuel Price Reporting Scheme](https://www.treasury.qld.gov.au/policies-and-programs/fuel-in-queensland/). QLD fuel retailers are required to report price changes shortly after they occur. Terminal gate prices are from the [Australian Institute of Petroleum](https://www.aip.com.au/).
+The code is under the [MIT licence](LICENSE). The data has its own terms:
+
+- **Queensland open data** (price history): © State of Queensland, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The chart above is made from it.
+- **Live prices** come from the [Queensland fuel price reporting scheme](https://www.treasury.qld.gov.au/policies-and-programs/fuel-in-queensland/). They have a data licence of their own, which you accept when you sign up for your token.
+- **Wholesale prices**: © [Australian Institute of Petroleum](https://www.aip.com.au/). Your bot fetches them for your personal use. The figures aren't part of this repo.
+
+This project isn't connected with the Queensland Government or the AIP.
