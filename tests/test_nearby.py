@@ -8,7 +8,7 @@ import pytest
 
 import fuel_bot
 import nearby
-from test_fuel_bot import fake_interaction, price, uses_until_cooldown
+from conftest import fake_interaction, price, uses_until_cooldown
 
 CBD = (-27.4705, 153.0260)
 AIRPORT = (-27.3842, 153.1175)

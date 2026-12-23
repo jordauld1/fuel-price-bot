@@ -15,6 +15,7 @@ import pytest
 import fuel_bot
 import store
 from analysis import CycleStatus, DayStat
+from conftest import fake_interaction, price, uses_until_cooldown
 
 pytestmark = pytest.mark.usefixtures("db")
 
@@ -134,12 +135,6 @@ def test_bot_starts_with_blank_or_bad_settings(settings, expected, warned):
     assert run.stdout.split() == expected.split()
     warnings = [line for line in run.stderr.splitlines() if " fuelbot: " in line]
     assert len(warnings) == len(warned) and all(any(n in w for w in warnings) for n in warned)
-
-
-def fake_interaction():
-    return SimpleNamespace(
-        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock())
-    )
 
 
 @pytest.mark.parametrize("quiet_days, phase", [(30, "low"), (100, "unclear")])
@@ -475,10 +470,6 @@ def station(site_id, brand=5, name="Station", address="1 Some St"):
     return {"S": site_id, "B": brand, "N": name, "A": address}
 
 
-def price(site_id, cents, fuel=2, changed="2026-10-07T01:00:00"):
-    return {"SiteId": site_id, "FuelId": fuel, "Price": cents * 10, "TransactionDateUtc": changed}
-
-
 def test_only_real_prices_are_listed():
     sites = [station(s) for s in range(1, 6)]
     prices = [price(1, 999.9), price(2, 189.9), price(3, 0.1), price(4, 600), price(5, 50)]
@@ -536,21 +527,6 @@ def test_normal_price_list_is_complete():
     embed = price_list(5, [2, 12, 5], address="1 Some St")
     assert len(embed.fields) == 3 and all(f.value.count("¢/L") == 5 for f in embed.fields)
     assert "shortened" not in embed.footer.text
-
-
-def uses_until_cooldown(command, users=(1,), channels=(1,)):
-    """How often `command` runs before its checks refuse, taking turns between users and channels."""
-    now = datetime.now().astimezone()
-    for n in range(100):
-        interaction = SimpleNamespace(
-            user=SimpleNamespace(id=users[n % len(users)]), channel_id=channels[n % len(channels)], created_at=now
-        )
-        try:
-            for check in command.checks:
-                asyncio.run(check(interaction))
-        except fuel_bot.app_commands.CommandOnCooldown as e:
-            return n, e.cooldown.per
-    return None
 
 
 @pytest.mark.parametrize("name", ["fuel_command", "fuel_search_command", "fuel_cycle_command", "fuel_chart_command"])
