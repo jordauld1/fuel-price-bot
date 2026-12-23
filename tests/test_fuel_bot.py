@@ -326,6 +326,16 @@ def test_early_alert_posts_in_any_other_phase(clock, alerts, phase, reason):
     assert store.kv_get("alerted_phase") == ("unclear" if reason == "suspended" else None)
 
 
+def test_early_alert_does_not_follow_a_hike_alert(clock, alerts):
+    """After an outage the hike may be missing from the data, and look like it's yet to come."""
+    assert len(alerts("hike")) == 1
+    for days in (0, 5, 9):
+        clock(NOW + timedelta(days=days))
+        assert alerts("falling", **EARLY) == []
+    clock(NOW + timedelta(days=10))
+    assert len(alerts("falling", **EARLY)) == 1
+
+
 def test_early_alert_names_brands_and_the_cheapest_stations(clock, alerts, names):
     brands = {1: 5, 2: 113, 3: 113, 4: 5, 5: 113, 6: 23}
     sites = [station(s, brand=b, name=f"Station {s}") for s, b in brands.items()]

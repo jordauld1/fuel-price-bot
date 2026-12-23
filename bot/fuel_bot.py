@@ -767,6 +767,10 @@ async def maybe_send_early_alert(status: analysis.CycleStatus, sites: list[dict]
     `alerted_phase` is left alone, so the hike itself still gets announced."""
     if await posted_within(EARLY_ALERT_DAYS, "early_alert_on"):
         return
+    # After an outage, a hike that has been announced may be missing from the
+    # data, so stations still catching up with it look like the start of one.
+    if await posted_within(analysis.HIKE_REFRACTORY_DAYS, "hike_alert_on"):
+        return
     channel = bot.get_channel(DAILY_CHANNEL_ID)
     if not channel:
         return
