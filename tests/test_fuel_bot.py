@@ -2,6 +2,9 @@
 
 import asyncio
 import io
+import os
+import subprocess
+import sys
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -77,6 +80,48 @@ def test_24h_share_counts_once_watching_for_24h(clock):
 def test_site_refresh_is_not_a_snapshot():
     asyncio.run(fuel_bot.record_snapshot([{"S": 1, "N": "Somewhere"}], []))
     assert store.observing_since() is None
+
+
+@pytest.mark.parametrize("raw, value, warns", [
+    (None, 7, False), ("", 7, False), ("  ", 7, False), ("12", 12, False), (" 12 ", 12, False),
+    ("your-discord-channel-id", 7, True), ("7.5", 7, True),
+])
+def test_env_int(monkeypatch, caplog, raw, value, warns):
+    monkeypatch.delenv("SOME_SETTING", raising=False)
+    if raw is not None:
+        monkeypatch.setenv("SOME_SETTING", raw)
+    assert fuel_bot._env_int("SOME_SETTING", 7) == value
+    assert ("SOME_SETTING" in caplog.text) == warns
+    assert not warns or raw not in caplog.text
+
+
+INT_SETTINGS = (
+    "FPQ_GEO_REGION_LEVEL", "FPQ_GEO_REGION_ID", "DISCORD_CHANNEL_ID", "DAILY_ALERT_HOUR",
+    "SNAPSHOT_MINUTES", "HISTORY_MONTHS", "CYCLE_FUEL_ID", "DAILY_CHART_DAYS",
+)
+DEFAULTS = "2 1 0 7 30 18 2 90 0.12"
+
+
+@pytest.mark.parametrize("settings, expected, warned", [
+    (dict.fromkeys((*INT_SETTINGS, "CYCLE_BUY_SLACK"), ""), DEFAULTS, ()),
+    (dict.fromkeys((*INT_SETTINGS, "CYCLE_BUY_SLACK"), "oops"), DEFAULTS, (*INT_SETTINGS, "CYCLE_BUY_SLACK")),
+    ({"DAILY_ALERT_HOUR": "24", "SNAPSHOT_MINUTES": "1"}, "2 1 0 7 5 18 2 90 0.12", ("DAILY_ALERT_HOUR",)),
+    ({"DAILY_ALERT_HOUR": "0", "CYCLE_BUY_SLACK": "0.2"}, "2 1 0 0 30 18 2 90 0.2", ()),
+])
+def test_bot_starts_with_blank_or_bad_settings(settings, expected, warned):
+    """Settings are read on import, so each case needs its own process."""
+    names = "DEFAULT_REGION_LEVEL DEFAULT_REGION_ID DAILY_CHANNEL_ID DAILY_ALERT_HOUR SNAPSHOT_MINUTES " \
+            "HISTORY_MONTHS CYCLE_FUEL_ID DAILY_CHART_DAYS analysis.BUY_SLACK"
+    show = ", ".join(f"b.{n}" for n in names.split())
+    env = {k: v for k, v in os.environ.items() if k not in (*INT_SETTINGS, "CYCLE_BUY_SLACK")}
+    run = subprocess.run(
+        [sys.executable, "-c", f"import fuel_bot as b; print({show})"],
+        cwd=os.path.dirname(fuel_bot.__file__), env=env | settings, capture_output=True, text=True,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == expected.split()
+    warnings = [line for line in run.stderr.splitlines() if " fuelbot: " in line]
+    assert len(warnings) == len(warned) and all(any(n in w for w in warnings) for n in warned)
 
 
 def fake_interaction():

@@ -28,24 +28,48 @@ import charts
 import sources
 import store
 
+# Before the settings are read, so a bad one can be reported.
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+log = logging.getLogger("fuelbot")
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+
+
+def _env_int(name: str, default: int) -> int:
+    """A whole-number setting. Blank means the default: docker-compose passes
+    variables that aren't set as blank."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        # The value isn't logged, in case a token was pasted on the wrong line.
+        log.warning("%s isn't a whole number, using %d", name, default)
+        return default
+
 
 DISCORD_TOKEN = os.environ["DISCORD_BOT_TOKEN"]
 FPQ_TOKEN = os.environ["FPQ_SUBSCRIBER_TOKEN"]
 FPQ_BASE = os.environ.get(
     "FPQ_API_BASE", "https://fppdirectapi-prod.fuelpricesqld.com.au"
 )
-DEFAULT_REGION_LEVEL = int(os.environ.get("FPQ_GEO_REGION_LEVEL", "2"))
-DEFAULT_REGION_ID = int(os.environ.get("FPQ_GEO_REGION_ID", "1"))
+DEFAULT_REGION_LEVEL = _env_int("FPQ_GEO_REGION_LEVEL", 2)
+DEFAULT_REGION_ID = _env_int("FPQ_GEO_REGION_ID", 1)
 DEFAULT_REGION_NAME = os.environ.get("FPQ_DEFAULT_REGION_NAME", "Brisbane")
 
 # Channel ID for the daily scheduled alert (right-click channel > Copy Channel ID)
-DAILY_CHANNEL_ID = int(os.environ.get("DISCORD_CHANNEL_ID", "0"))
+DAILY_CHANNEL_ID = _env_int("DISCORD_CHANNEL_ID", 0)  # 0 = no scheduled posts
 
 # Hour to send daily alert (in AEST, 24h format)
-DAILY_ALERT_HOUR = int(os.environ.get("DAILY_ALERT_HOUR", "7"))
+DAILY_ALERT_HOUR = _env_int("DAILY_ALERT_HOUR", 7)
+if not 0 <= DAILY_ALERT_HOUR <= 23:
+    log.warning("DAILY_ALERT_HOUR must be 0 to 23, using 7")
+    DAILY_ALERT_HOUR = 7
 
 # Default fuel types for the daily alert
 DAILY_FUEL_IDS: set[int] = {2, 12, 5, 8, 3, 19}  # ULP, E10, P95, P98, Diesel, E85
@@ -53,15 +77,18 @@ DAILY_FUEL_IDS: set[int] = {2, 12, 5, 8, 3, 19}  # ULP, E10, P95, P98, Diesel, E
 COUNTRY_ID = 21  # Australia
 
 # Price history & cycle tracking
-SNAPSHOT_MINUTES = int(os.environ.get("SNAPSHOT_MINUTES", "30"))
-HISTORY_MONTHS = int(os.environ.get("HISTORY_MONTHS", "18"))
-CYCLE_FUEL_ID = int(os.environ.get("CYCLE_FUEL_ID", "2"))  # Unleaded
+SNAPSHOT_MINUTES = max(5, _env_int("SNAPSHOT_MINUTES", 30))  # go easy on the API
+HISTORY_MONTHS = _env_int("HISTORY_MONTHS", 18)
+CYCLE_FUEL_ID = _env_int("CYCLE_FUEL_ID", 2)  # Unleaded
 # Optional tuning of the calibrated buy zone (share of the typical cycle swing
 # above the typical trough margin); see analysis.py for how it's derived.
-if os.environ.get("CYCLE_BUY_SLACK"):
-    analysis.BUY_SLACK = float(os.environ["CYCLE_BUY_SLACK"])
+if os.environ.get("CYCLE_BUY_SLACK", "").strip():
+    try:
+        analysis.BUY_SLACK = float(os.environ["CYCLE_BUY_SLACK"])
+    except ValueError:
+        log.warning("CYCLE_BUY_SLACK isn't a number, using %s", analysis.BUY_SLACK)
 CYCLE_ALERTS = os.environ.get("CYCLE_ALERTS", "true").lower() in ("1", "true", "yes")
-DAILY_CHART_DAYS = int(os.environ.get("DAILY_CHART_DAYS", "90"))  # 0 disables
+DAILY_CHART_DAYS = _env_int("DAILY_CHART_DAYS", 90)  # 0 disables
 
 # Which wholesale series each fuel is measured against. E10 is sold off the
 # ULP terminal price; premium grades carry their own margins so get none.
@@ -70,11 +97,6 @@ CYCLE_FUELS = {2: "Unleaded", 12: "E10"}
 CHART_FUELS = {2: "Unleaded", 12: "E10", 5: "Premium 95", 8: "Premium 98", 3: "Diesel", 14: "Premium Diesel"}
 
 AEST = timezone(timedelta(hours=10))
-
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-)
-log = logging.getLogger("fuelbot")
 
 # ---------------------------------------------------------------------------
 # Brand / Fuel lookups (loaded from API on startup, seeded with known IDs)
