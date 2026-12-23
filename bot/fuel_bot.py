@@ -87,7 +87,7 @@ if os.environ.get("CYCLE_BUY_SLACK", "").strip():
         analysis.BUY_SLACK = float(os.environ["CYCLE_BUY_SLACK"])
     except ValueError:
         log.warning("CYCLE_BUY_SLACK isn't a number, using %s", analysis.BUY_SLACK)
-CYCLE_ALERTS = os.environ.get("CYCLE_ALERTS", "true").lower() in ("1", "true", "yes")
+CYCLE_ALERTS = (os.environ.get("CYCLE_ALERTS", "").strip() or "true").lower() in ("1", "true", "yes")
 DAILY_CHART_DAYS = _env_int("DAILY_CHART_DAYS", 90)  # 0 disables
 
 # Which wholesale series each fuel is measured against. E10 is sold off the
@@ -150,6 +150,10 @@ async def get_public_session() -> aiohttp.ClientSession:
     return _public_session
 
 
+def _token_refused(e: Exception) -> bool:
+    return isinstance(e, aiohttp.ClientResponseError) and e.status in (401, 403)
+
+
 async def api_get(path: str, params: dict | None = None, attempts: int = 3) -> dict:
     session = await get_session()
     params = params or {}
@@ -162,13 +166,32 @@ async def api_get(path: str, params: dict | None = None, attempts: int = 3) -> d
                 resp.raise_for_status()
                 return await resp.json()
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            if isinstance(e, aiohttp.ClientResponseError) and e.status in (401, 403):
+            if _token_refused(e):
                 log.error("The fuel API refused access (HTTP %d): check FPQ_SUBSCRIBER_TOKEN", e.status)
                 raise
             if attempt == attempts:
                 raise
             log.warning("API %s failed (attempt %d/%d), retrying", path, attempt, attempts)
             await asyncio.sleep(5 * attempt)
+
+
+class RetryPace:
+    """Minutes until a loop should run again. After a failure it tries again
+    soon, then less and less often: a source that has gone for good shouldn't
+    be asked every few minutes forever."""
+
+    LONGEST = 12 * 60
+
+    def __init__(self, normal: int, first_retry: int):
+        self.normal = normal
+        self.first_retry = self._retry = first_retry
+
+    def next_wait(self, ok: bool) -> int:
+        if ok:
+            self._retry = self.first_retry
+            return self.normal
+        wait, self._retry = self._retry, min(self._retry * 2, self.LONGEST)
+        return wait
 
 
 async def load_reference_data():
@@ -196,17 +219,21 @@ async def load_reference_data():
     log.info("Loaded %d QLD regions", len(ALL_REGIONS))
 
 
-@tasks.loop(minutes=5)
+_reference_pace = RetryPace(normal=24 * 60, first_retry=5)
+
+
+@tasks.loop(hours=24)
 async def reference_loop():
-    """Retries every 5 minutes until the names load, then refreshes them daily.
-    Until then prices show fallback names ("Brand 5")."""
+    """Loads the names daily, sooner after a failure. Until they have loaded,
+    prices show fallback names ("Brand 5")."""
+    ok = False
     try:
         await load_reference_data()
-    except Exception:
-        log.exception("Loading brands, fuel types and regions failed")
-        reference_loop.change_interval(minutes=5)
-    else:
-        reference_loop.change_interval(hours=24)
+        ok = True
+    except Exception as e:
+        if not _token_refused(e):  # api_get has already said so
+            log.exception("Loading brands, fuel types and regions failed")
+    reference_loop.change_interval(minutes=_reference_pace.next_wait(ok))
 
 
 async def fetch_prices(
@@ -563,20 +590,14 @@ async def snapshot_loop():
         log.exception("Snapshot failed")
 
 
-# After a failed sync, try again soon, then less and less often: a source that
-# has gone for good shouldn't be asked every half hour forever.
-SYNC_MINUTES = 12 * 60
-SYNC_RETRY_MINUTES = 30
-_sync_retry = SYNC_RETRY_MINUTES
+_sync_pace = RetryPace(normal=12 * 60, first_retry=30)
 
 
-@tasks.loop(minutes=SYNC_MINUTES)
+@tasks.loop(hours=12)
 async def history_sync_loop():
-    global _sync_retry
-    if await sync_reference_history():
-        wait, _sync_retry = SYNC_MINUTES, SYNC_RETRY_MINUTES
-    else:
-        wait, _sync_retry = _sync_retry, min(_sync_retry * 2, SYNC_MINUTES)
+    ok = await sync_reference_history()
+    wait = _sync_pace.next_wait(ok)
+    if not ok:
         log.warning("History sync incomplete, next try in %d minutes", wait)
     history_sync_loop.change_interval(minutes=wait)
     # Start snapshotting only once history is in place, so the first cycle

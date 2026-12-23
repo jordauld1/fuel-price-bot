@@ -7,7 +7,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -94,6 +94,16 @@ def test_env_int(monkeypatch, caplog, raw, value, warns):
     assert fuel_bot._env_int("SOME_SETTING", 7) == value
     assert ("SOME_SETTING" in caplog.text) == warns
     assert not warns or raw not in caplog.text
+
+
+@pytest.mark.parametrize("raw, on", [("", True), (" ", True), ("yes", True), ("false", False), ("0", False)])
+def test_blank_cycle_alerts_means_on(raw, on):
+    run = subprocess.run(
+        [sys.executable, "-c", "import fuel_bot; print(fuel_bot.CYCLE_ALERTS)"],
+        cwd=os.path.dirname(fuel_bot.__file__), env=os.environ | {"CYCLE_ALERTS": raw},
+        capture_output=True, text=True,
+    )
+    assert run.stdout.strip() == str(on)
 
 
 INT_SETTINGS = (
@@ -206,13 +216,24 @@ def test_api_get_does_not_retry_a_refused_token(monkeypatch, caplog, status, tri
     assert len(errors) == (1 if tries == 1 else 0) and all("FPQ_SUBSCRIBER_TOKEN" in e for e in errors)
 
 
-def test_reference_data_is_retried_until_it_loads(monkeypatch):
+def test_reference_data_is_retried_soon_then_less_often(monkeypatch):
+    monkeypatch.setattr(fuel_bot, "_reference_pace", fuel_bot.RetryPace(24 * 60, 5))
     waits = []
-    for error in (aiohttp.ClientError("down"), http_error(401), None, asyncio.TimeoutError()):
+    for error in [aiohttp.ClientError("down")] * 9 + [None, asyncio.TimeoutError()]:
         monkeypatch.setattr(fuel_bot, "api_get", AsyncMock(side_effect=error, return_value={}))
         asyncio.run(fuel_bot.reference_loop())
-        waits.append((fuel_bot.reference_loop.hours, fuel_bot.reference_loop.minutes))
-    assert waits == [(0, 5), (0, 5), (24, 0), (0, 5)]
+        waits.append(fuel_bot.reference_loop.minutes)
+    assert waits == [5, 10, 20, 40, 80, 160, 320, 640, 720, 24 * 60, 5]
+
+
+@pytest.mark.parametrize("status, tracebacks", [(401, 0), (500, 1)])
+def test_refused_token_is_logged_as_one_line(monkeypatch, caplog, status, tracebacks):
+    session = SimpleNamespace(get=Mock(side_effect=http_error(status)))
+    monkeypatch.setattr(fuel_bot, "get_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(fuel_bot.asyncio, "sleep", AsyncMock())
+    asyncio.run(fuel_bot.reference_loop())
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1 and sum(bool(r.exc_info) for r in errors) == tracebacks
 
 
 class FakeLoop:
@@ -271,7 +292,7 @@ def test_sync_reports_whether_everything_worked(monkeypatch, broken):
 def test_failed_sync_is_retried_soon_then_less_often(monkeypatch):
     snapshots = FakeLoop()
     monkeypatch.setattr(fuel_bot, "snapshot_loop", snapshots)
-    monkeypatch.setattr(fuel_bot, "_sync_retry", fuel_bot.SYNC_RETRY_MINUTES)
+    monkeypatch.setattr(fuel_bot, "_sync_pace", fuel_bot.RetryPace(12 * 60, 30))
     results = [False] * 7 + [True, False]
     monkeypatch.setattr(fuel_bot, "sync_reference_history", AsyncMock(side_effect=results))
     waits = []
