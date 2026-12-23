@@ -192,6 +192,23 @@ def test_long_stretch_without_hike_is_suspended_even_across_gap():
     assert st.days_without_hike >= 80
 
 
+def test_suspended_wins_over_volatile():
+    stats = flat_stretch([160.0] * 80)
+    last = stats[-1].day
+    tgp = {last - timedelta(days=k): 160.0 + 2.0 * (14 - k) for k in range(15)}
+    st = analysis.cycle_status(stats, last, tgp_history=tgp)
+    assert st.wholesale_range > analysis.VOLATILITY_RATIO * st.calibration.swing
+    assert (st.phase, st.reason) == ("unclear", "suspended")
+
+
+def test_missing_wholesale_is_unclear():
+    for missing in (1, 2, 3, 5):
+        stats = flat_stretch([160.0] * 5 + [None] * missing)
+        st = analysis.cycle_status(stats, stats[-1].day)
+        assert (st.phase, st.reason) == ("unclear", "no-wholesale"), missing
+        assert "wholesale price hasn't updated" in st.advice() and "165.0" in st.advice()
+
+
 def test_stale_wholesale_is_flagged():
     stats = synthetic_cycle(n_cycles=4, length=40)
     analysis.attach_tgp(stats[-1:], {stats[-1].day - timedelta(days=6): 160.0})

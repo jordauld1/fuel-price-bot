@@ -226,7 +226,7 @@ def calibrate(stats: list[DayStat], hikes: list[int], *, buy_slack: float | None
 @dataclass
 class CycleStatus:
     phase: str                    # hike | low | falling | unclear | unknown
-    reason: str = ""              # for unclear: volatile | suspended; for unknown: no-data | no-trend
+    reason: str = ""              # for unclear: suspended | volatile | no-wholesale; for unknown: no-data | no-trend
     latest: DayStat | None = None
     margin_trend: float | None = None   # c/L per day over recent days (negative = falling)
     last_hike: date | None = None
@@ -256,6 +256,8 @@ class CycleStatus:
     def headline(self) -> str:
         if self.phase == "unknown" and self.reason == "no-trend":
             return "Still learning the current trend"
+        if self.phase == "unclear" and self.reason == "no-wholesale":
+            return "Can't read the cycle right now"
         return {
             "hike": "Prices are going up — fill up now",
             "low": "Near the bottom of the cycle — good time to buy",
@@ -295,6 +297,11 @@ class CycleStatus:
             )
             return f"Median {s.median:.1f}¢ ({mtxt}).{rate}{when} Top up only what you need."
         if self.phase == "unclear":
+            if self.reason == "no-wholesale":
+                return (
+                    "The wholesale price hasn't updated, so I can't tell where in the cycle prices are. "
+                    f"Median {s.median:.1f}¢; buy as needed."
+                )
             if self.reason == "volatile":
                 why = (
                     f"Wholesale has moved {self.wholesale_range:.0f}¢ in the last two weeks, "
@@ -396,18 +403,21 @@ def cycle_status(
         st.days_since_hike is not None and st.days_since_hike <= 2
     ):
         st.phase = "hike"
-    elif volatile:
-        st.phase, st.reason = "unclear", "volatile"
     elif suspended:
         st.phase, st.reason = "unclear", "suspended"
+    elif volatile:
+        st.phase, st.reason = "unclear", "volatile"
+    elif margin is None:
+        # Everything below is judged on margin.
+        st.phase, st.reason = "unclear", "no-wholesale"
     elif st.margin_trend is None:
         st.phase, st.reason = "unknown", "no-trend"
-    elif margin is not None and margin <= buy and not falling:
+    elif margin <= buy and not falling:
         st.phase = "low"
     else:
         st.phase = "falling"
         estimates = []
-        if margin is not None and falling and margin > buy:
+        if falling and margin > buy:
             estimates.append((margin - buy) / -st.margin_trend)
         if st.typical_length and st.days_since_hike is not None:
             remaining = st.typical_length - st.days_since_hike - 3
