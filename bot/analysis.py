@@ -131,9 +131,12 @@ def attach_tgp(stats: list[DayStat], tgp: dict[date, float], carry_days: int = 7
             s.tgp_day = last
 
 
-def _value(s: DayStat) -> float:
-    m = s.margin
-    return s.median if m is None else m
+def _rise(a: DayStat, b: DayStat) -> float:
+    """Change from day `a` to day `b`: in margin if both days have one, else in
+    median. Margin against median would look like a jump of the whole TGP."""
+    if a.margin is not None and b.margin is not None:
+        return b.margin - a.margin
+    return b.median - a.median
 
 
 def _level(s: DayStat) -> float:
@@ -147,12 +150,12 @@ def find_hikes(stats: list[DayStat], jump_pct: float | None = None) -> list[int]
     i = 0
     while i < len(stats):
         today = stats[i]
-        prior = [
-            _value(p)
+        rises = [
+            _rise(p, today)
             for p in stats[max(0, i - HIKE_LOOKBACK_DAYS) : i]
             if 1 <= (today.day - p.day).days <= HIKE_LOOKBACK_DAYS
         ]
-        if prior and _value(today) - min(prior) >= jump_pct * _level(today):
+        if rises and max(rises) >= jump_pct * _level(today):
             hikes.append(i)
             skip_until = today.day + timedelta(days=HIKE_REFRACTORY_DAYS)
             while i < len(stats) and stats[i].day < skip_until:
@@ -370,7 +373,12 @@ def cycle_status(
         st.wholesale_range = round(max(tgps) - min(tgps), 1)
 
     # Trend needs at least 3 daily points spanning 2+ days in the last 4 days.
-    window = [(s.day, _value(s)) for s in stats if (latest.day - s.day).days <= 4]
+    # All margins or all medians, never a mix.
+    window = [s for s in stats if (latest.day - s.day).days <= 4]
+    if latest.margin is None:
+        window = [(s.day, s.median) for s in window]
+    else:
+        window = [(s.day, s.margin) for s in window if s.margin is not None]
     if len(window) >= 3 and (window[-1][0] - window[0][0]).days >= 2:
         st.margin_trend = _slope(window)
     falling = st.margin_trend is not None and st.margin_trend <= -0.5

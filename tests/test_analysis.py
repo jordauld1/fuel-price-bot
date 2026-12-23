@@ -23,6 +23,15 @@ def synthetic_cycle(n_cycles=4, length=40, trough=5.0, peak=50.0, tgp=160.0):
     return stats
 
 
+def flat_stretch(tgps, median=165.0):
+    """Four cycles, then a flat day for each wholesale price given (None = missing)."""
+    stats = synthetic_cycle(n_cycles=4, length=40)
+    last = stats[-1].day
+    return stats + [
+        DayStat(last + timedelta(days=k), median, median - 7, 400, tgp) for k, tgp in enumerate(tgps, 1)
+    ]
+
+
 def test_daily_stats_forward_fills_and_skips_uncovered_days():
     changes = [(s, "2025-01-01 08:00", 180.0 + s) for s in range(30)]
     changes += [(s, "2025-01-03 09:00", 150.0) for s in range(4)]
@@ -58,6 +67,27 @@ def test_find_hikes_ignores_jump_across_gap():
     stats = synthetic_cycle(n_cycles=1, length=40)
     after_gap = DayStat(stats[-1].day + timedelta(days=30), 260.0, 250.0, 400, 160.0)
     assert analysis.find_hikes(stats + [after_gap]) == []
+
+
+def test_missing_wholesale_is_not_a_hike():
+    regular = analysis.find_hikes(synthetic_cycle(n_cycles=4, length=40))
+    for missing in (1, 2, 3, 5):
+        stats = flat_stretch([160.0] * 5 + [None] * missing)
+        assert analysis.find_hikes(stats) == regular, missing
+
+
+def test_real_jump_is_a_hike_without_wholesale():
+    for tgps in ([None], [None, None], [None, 160.0]):  # the last: wholesale returns on the day of the jump
+        stats = flat_stretch([160.0] * 5 + tgps)
+        stats[-1].median += 30
+        assert analysis.find_hikes(stats)[-1] == len(stats) - 1
+        assert analysis.cycle_status(stats, stats[-1].day).phase == "hike"
+
+
+def test_trend_does_not_mix_margin_and_median():
+    for tgps in ([160.0, 160.0, 160.0, None, None], [160.0, None, None, 160.0, 160.0], [None] * 5):
+        stats = flat_stretch(tgps)
+        assert analysis.cycle_status(stats, stats[-1].day).margin_trend == 0, tgps
 
 
 def test_status_low_near_trough():
