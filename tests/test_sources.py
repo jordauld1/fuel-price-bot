@@ -1,8 +1,11 @@
-"""Tests for the wholesale price sources (no network)."""
+"""Tests for the outside price sources: Queensland open data and AIP (no network)."""
 
 import asyncio
 import io
+from contextlib import asynccontextmanager
 from datetime import date, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import openpyxl
 import pytest
@@ -134,6 +137,35 @@ def test_parse_tgp_page_returns_nothing_for_unknown_layout(page):
     assert sources.parse_tgp_page(page) == []
 
 
+def workbook(**sheets):
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, rows in sheets.items():
+        ws = wb.create_sheet(name.replace("_", " "))
+        for row in rows:
+            ws.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_parse_tgp_xlsx_finds_the_city_wherever_its_column_is():
+    day = datetime(2026, 12, 18)
+    data = workbook(
+        Notes=[["Prices include GST"]],
+        Petrol_TGP=[["AVERAGE ULP TGPS", "Sydney", "Brisbane"], [day, 199.9, 187.3]],
+        Diesel_TGP=[["AVERAGE DIESEL TGPS", None, "BRISBANE ", "Sydney"], [day, None, 220, 230.0]],
+    )
+    assert sources.parse_tgp_xlsx(data) == [("2026-12-18", "ULP", 187.3), ("2026-12-18", "Diesel", 220.0)]
+    assert sources.parse_tgp_xlsx(data, "Sydney") == [("2026-12-18", "ULP", 199.9), ("2026-12-18", "Diesel", 230.0)]
+
+
+def test_parse_tgp_xlsx_skips_a_missing_sheet_and_rows_without_a_price():
+    rows = [["", "Brisbane"], [datetime(2026, 12, 17), None], ["Average", 187.0], [datetime(2026, 12, 18), 187.3]]
+    assert sources.parse_tgp_xlsx(workbook(Petrol_TGP=rows)) == [("2026-12-18", "ULP", 187.3)]
+    assert sources.parse_tgp_xlsx(workbook(Something_else=rows)) == []
+
+
 def test_refresh_stores_both_sources_and_daily_page_wins():
     refresh(FakeSession(HISTORY | DAILY))
     assert stored() == {"2026-12-16": 187.6} | dict(zip(DAYS, ULP))
@@ -177,3 +209,100 @@ def test_refresh_retries_spreadsheet_that_could_not_be_read():
     session.pages |= HISTORY
     refresh(session)
     assert stored()["2026-12-16"] == 187.6
+
+
+# --- Queensland open data ------------------------------------------------------
+
+CSV_HEADER = (
+    "SiteId,Site_Name,Site_Brand,Sites_Address_Line_1,Site_Suburb,Site_State,Site_Post_Code,"
+    "Site_Latitude,Site_Longitude,Fuel_Type,Price,TransactionDateutc"
+)
+
+
+def csv_row(site=1, fuel="Unleaded", tenths=1899, ts="01/10/2026 02:30"):
+    """`tenths`: the file has prices in tenths of a cent."""
+    return f'{site},"Shop, Fuel & Co",BP,1 Some St,Milton,QLD,4064,-27.47,153.0,{fuel},{tenths},{ts}'
+
+
+def parse_csv(tmp_path, *rows, header=CSV_HEADER, sites=(1, 2)):
+    path = tmp_path / "month.csv"
+    path.write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+    return sources.parse_month_csv(str(path), set(sites))
+
+
+@pytest.mark.parametrize("ts", [
+    "01/10/2026 02:30", "01/10/2026 02:30:59", "2026-10-01 02:30:59", "2026-10-01T02:30:59", " 01/10/2026 02:30 ",
+])
+def test_month_csv_reads_every_date_format_as_utc(tmp_path, ts):
+    assert parse_csv(tmp_path, csv_row(ts=ts)) == [(1, 2, "2026-10-01 12:30", 189.9)]
+
+
+def test_month_csv_goes_by_position_as_headers_vary(tmp_path):
+    """Some months start with a byte order mark."""
+    for header in ("\ufeff" + CSV_HEADER, CSV_HEADER.lower().replace("_", " ")):
+        rows = parse_csv(tmp_path, csv_row(), csv_row(site=2, fuel="e10", tenths=1799, ts="31/10/2026 20:00"), header=header)
+        assert rows == [(1, 2, "2026-10-01 12:30", 189.9), (2, 12, "2026-11-01 06:00", 179.9)]
+
+
+@pytest.mark.parametrize("row", [
+    csv_row(site=3),  # in another region
+    csv_row(site=""), csv_row(site="n/a"),
+    csv_row(fuel="Hydrogen"), csv_row(fuel=""),
+    csv_row(tenths="n/a"), csv_row(tenths=""),
+    csv_row(tenths=9999), csv_row(tenths=0), csv_row(tenths=18990),  # 9999: the fuel is unavailable
+    csv_row(ts=""), csv_row(ts="yesterday"), csv_row(ts="31/02/2026 02:30"),
+    "1,BP Milton,BP", "",
+])
+def test_month_csv_skips_rows_it_cannot_use(tmp_path, row):
+    good = csv_row(site=2)
+    assert parse_csv(tmp_path, row, good) == [(2, 2, "2026-10-01 12:30", 189.9)]
+
+
+def test_month_csv_can_be_empty(tmp_path):
+    assert parse_csv(tmp_path) == [] and parse_csv(tmp_path, header="") == []
+
+
+class CatalogueSession:
+    """Answers with each dataset's files, as {name: url}; an unknown dataset is a 404."""
+
+    def __init__(self, datasets):
+        self.datasets = datasets
+        self.requested = []
+
+    @asynccontextmanager
+    async def get(self, url, params):
+        assert url == sources.CKAN
+        self.requested.append(params["id"])
+        if params["id"] not in self.datasets:
+            yield SimpleNamespace(status=404, json=AsyncMock(return_value={"success": False}))
+            return
+        files = self.datasets[params["id"]]
+        resources = [{"id": f"id-{name}", "name": name, "url": link} for name, link in files.items()]
+        yield SimpleNamespace(status=200, json=AsyncMock(return_value={"result": {"resources": resources}}))
+
+
+def test_list_monthly_csvs(monkeypatch):
+    class Today(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 2, 10)
+
+    monkeypatch.setattr(sources, "date", Today)
+    session = CatalogueSession({
+        "fuel-price-reporting": {"Fuel Prices November 2023": "nov.csv", "Fuel Prices December 2023": "dec.CSV"},
+        "fuel-price-reporting-2024": {
+            "Fuel prices february 2024": "feb.csv", "Fuel Prices January 2024": "jan.csv",
+            "Column explanation": "columns.txt", "All of 2024": "all.csv",
+        },
+        "fuel-price-reporting-2026": {"Fuel Prices January 2026": "jan26.csv"},  # and none for 2025
+    })
+    found = asyncio.run(sources.list_monthly_csvs(session, date(2023, 12, 15)))
+    assert session.requested == [
+        "fuel-price-reporting", "fuel-price-reporting-2024", "fuel-price-reporting-2025", "fuel-price-reporting-2026",
+    ]
+    assert found == [
+        (date(2023, 12, 1), "id-Fuel Prices December 2023", "dec.CSV"),
+        (date(2024, 1, 1), "id-Fuel Prices January 2024", "jan.csv"),
+        (date(2024, 2, 1), "id-Fuel prices february 2024", "feb.csv"),
+        (date(2026, 1, 1), "id-Fuel Prices January 2026", "jan26.csv"),
+    ]

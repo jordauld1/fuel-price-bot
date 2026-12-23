@@ -30,6 +30,37 @@ def test_observing_run_starts_continues_and_restarts_after_a_gap():
     assert store.observing_since() == back
 
 
+def test_everything_stored_comes_back():
+    store.upsert_sites([(1, "BP Milton", 5, "1 Some St", -27.47, 153.0), (2, "Shell", 20, "", None, None)])
+    store.upsert_sites([(2, "Reddy Express", 3421193, "", None, None)])
+    assert store.site_ids() == {1, 2}
+    with store.connect() as c:
+        assert c.execute("SELECT name, brand_id FROM sites WHERE site_id=2").fetchone() == ("Reddy Express", 3421193)
+
+    store.add_changes([row(1, 179.9), row(0, 189.9), row(0, 199.9, site=2), row(0, 209.9, fuel=3)], "csv")
+    assert store.load_changes(2, START) == [(1, *row(0, 189.9)[2:]), (1, *row(1, 179.9)[2:]), (2, *row(0, 199.9)[2:])]
+    assert store.load_changes(2, START + timedelta(days=1)) == [(1, *row(1, 179.9)[2:])]
+
+    days = [START.date() + timedelta(days=d) for d in range(3)]
+    store.mark_coverage(days, "csv")
+    store.mark_coverage(days[:1], "api")
+    assert store.covered_days(days[1]) == set(days[1:])
+
+    store.upsert_tgp([(str(days[0]), "ULP", 187.0), (str(days[1]), "ULP", 188.0), (str(days[1]), "Diesel", 220.0)])
+    store.upsert_tgp([(str(days[1]), "ULP", 188.5)])  # corrected
+    assert store.load_tgp("ULP", days[0]) == {days[0]: 187.0, days[1]: 188.5}
+    assert store.load_tgp("ULP", days[1]) == {days[1]: 188.5} and store.load_tgp("LPG", days[0]) == {}
+
+    assert not store.is_ingested("october")
+    store.mark_ingested("october", 30703)
+    assert store.is_ingested("october")
+
+    assert store.kv_get("alerted_phase") is None
+    store.kv_set("alerted_phase", "low")
+    store.kv_set("alerted_phase", "hike")
+    assert store.kv_get("alerted_phase") == "hike"
+
+
 def row(days, cents, site=1, fuel=2):
     """A price row `days` after START."""
     return site, fuel, (START + timedelta(days=days)).strftime(store.TS_FORMAT), cents
