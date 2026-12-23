@@ -83,6 +83,17 @@ def test_real_jump_is_a_hike_without_wholesale():
         assert analysis.cycle_status(stats, stats[-1].day).phase == "hike"
 
 
+def test_a_hike_shows_in_the_pump_price_and_in_the_margin():
+    """31 Mar 2026: wholesale dropped 12c in a day, and the margin jumped with nobody raising prices."""
+    regular = analysis.find_hikes(synthetic_cycle(n_cycles=4, length=40))
+    for wholesale, pump, hike in ((-20, 0, False), (-20, 5, False), (20, 20, False), (-20, 20, True), (0, 20, True)):
+        stats = flat_stretch([160.0] * 5 + [160.0 + wholesale])
+        stats[-1].median += pump
+        found = analysis.find_hikes(stats)
+        assert found == regular + ([len(stats) - 1] if hike else []), (wholesale, pump)
+        assert (analysis.cycle_status(stats, stats[-1].day).phase == "hike") == hike, (wholesale, pump)
+
+
 def test_trend_does_not_mix_margin_and_median():
     for tgps in ([160.0, 160.0, 160.0, None, None], [160.0, None, None, 160.0, 160.0], [None] * 5):
         stats = flat_stretch(tgps)

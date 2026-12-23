@@ -22,8 +22,10 @@ import statistics
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-# A jump in margin of at least this share of the price level, within
-# LOOKBACK days, is a restoration. (2025 restorations were 21-38% of TGP.)
+# A jump of at least this share of the price level, within LOOKBACK days and in
+# both the median and the margin, is a restoration. (The nine from May 2025 to
+# Dec 2026 were at least 8% within those days. All but the last, a small one,
+# came to 22-37% in the end.)
 HIKE_JUMP_PCT = 0.06
 HIKE_LOOKBACK_DAYS = 3
 # After a hike, skip this many days before looking for the next one.
@@ -149,11 +151,14 @@ def attach_tgp(stats: list[DayStat], tgp: dict[date, float], carry_days: int = 7
 
 
 def _rise(a: DayStat, b: DayStat) -> float:
-    """Change from day `a` to day `b`: in margin if both days have one, else in
-    median. Margin against median would look like a jump of the whole TGP."""
+    """Rise from day `a` to day `b` in both median and margin: the smaller of the
+    two. A drop in wholesale raises only the margin, and a rise in wholesale that
+    stations pass on raises only the median. Without a margin on both days it's
+    the median's, as margin against median would look like a jump of the whole TGP."""
+    rise = b.median - a.median
     if a.margin is not None and b.margin is not None:
-        return b.margin - a.margin
-    return b.median - a.median
+        rise = min(rise, b.margin - a.margin)
+    return rise
 
 
 def _level(s: DayStat) -> float:
