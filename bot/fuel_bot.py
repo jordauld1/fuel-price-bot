@@ -5,6 +5,7 @@ plus a scheduled daily alert.
 
 Commands:
   /fuel           - Best prices (default: Brisbane, major brands, top 3)
+  /fuel-near      - Cheapest stations around a suburb
   /fuel-cycle     - Where we are in the price cycle, and whether to buy now
   /fuel-chart     - Price history chart
   /fuel-now       - Trigger the daily alert immediately
@@ -17,6 +18,7 @@ import asyncio
 import math
 import os
 import logging
+import statistics
 from collections import Counter
 from datetime import date, datetime, time, timezone, timedelta
 from time import monotonic
@@ -28,6 +30,7 @@ from discord.ext import commands, tasks
 
 import analysis
 import charts
+import nearby
 import sources
 import store
 
@@ -122,6 +125,8 @@ MAJOR_BRAND_IDS: set[int] = {
 ALL_BRANDS: dict[int, str] = {}
 ALL_FUEL_TYPES: dict[int, str] = {}
 ALL_REGIONS: list[dict] = []  # level 2 QLD regions
+# All of Australia's suburbs, by id. Names repeat, so go by a station's suburb id.
+SUBURB_NAMES: dict[int, str] = {}
 
 # ---------------------------------------------------------------------------
 # API helpers
@@ -220,7 +225,11 @@ async def load_reference_data():
         if r["GeoRegionLevel"] == 2 and r["GeoRegionId"] <= 60:
             ALL_REGIONS.append(r)
     ALL_REGIONS.sort(key=lambda x: x["Name"])
-    log.info("Loaded %d QLD regions", len(ALL_REGIONS))
+    SUBURB_NAMES.clear()
+    for r in regions_data.get("GeographicRegions", []):
+        if r["GeoRegionLevel"] == 1:
+            SUBURB_NAMES[r["GeoRegionId"]] = r["Name"]
+    log.info("Loaded %d QLD regions and %d suburb names", len(ALL_REGIONS), len(SUBURB_NAMES))
 
 
 _reference_pace = RetryPace(normal=24 * 60, first_retry=5)
@@ -309,7 +318,7 @@ def find_best_prices(
     *,
     brand_ids: set[int] | None = None,
     fuel_ids: set[int] | None = None,
-    top_n: int = 3,
+    top_n: int | None = 3,
 ) -> dict[str, list[dict]]:
     """
     Find the top N cheapest prices per fuel type.
@@ -317,7 +326,7 @@ def find_best_prices(
     Args:
         brand_ids: If set, filter to these brands. None = all brands.
         fuel_ids: If set, filter to these fuel types. None = all types.
-        top_n: Number of cheapest stations per fuel type.
+        top_n: Number of cheapest stations per fuel type. None = all of them.
     """
     site_map = {}
     for s in sites:
@@ -325,6 +334,7 @@ def find_best_prices(
             "name": s.get("N", ""),
             "address": s.get("A", ""),
             "brandId": s.get("B"),
+            "position": nearby.position(s),
         }
 
     # Collect all valid prices grouped by fuel type
@@ -350,6 +360,7 @@ def find_best_prices(
             "station": site["name"],
             "brand": brand_name,
             "address": site["address"],
+            "position": site["position"],
             "fuelId": p["FuelId"],
             "changed": changed_at(p),
         }
@@ -385,6 +396,21 @@ FUEL_SORT_ORDER = [2, 12, 999, 5, 8, 13, 3, 6, 14, 1000, 19, 4, 11, 16, 21, 22, 
 FIELD_LIMIT = 1024
 EMBED_LIMIT = 6000
 
+DATA_SOURCE = "Data: QLD Fuel Price Reporting Scheme"
+
+
+def station_lines(entries: list[dict], *, medals: bool = True) -> list[str]:
+    """Each station's price, brand and address, and how far it is if that's known."""
+    lines = []
+    for i, e in enumerate(entries):
+        medal = "🥇🥈🥉"[i] if medals and i < 3 else ""
+        distance = f", {e['km']:.1f} km" if "km" in e else ""
+        lines.append(
+            f"{medal} **{e['price']:.1f} ¢/L** — {e['brand']}{distance}{age_note(e['changed'])}\n"
+            f"  {e['station']}, {e['address']}"
+        )
+    return lines
+
 
 def build_price_embed(
     best_prices: dict[str, list[dict]],
@@ -413,8 +439,7 @@ def build_price_embed(
         timestamp=now,
     )
 
-    footer = "Data: QLD Fuel Price Reporting Scheme"
-    embed.set_footer(text=f"{footer} · shortened to fit")
+    embed.set_footer(text=f"{DATA_SOURCE} · shortened to fit")
     shortened = False
 
     # Sort fuel types by preference
@@ -428,13 +453,7 @@ def build_price_embed(
 
     for fuel_name, entries in sorted(best_prices.items(), key=sort_key):
         emoji = FUEL_EMOJI.get(entries[0]["fuelId"], "⛽") if entries else "⛽"
-        lines = []
-        for i, e in enumerate(entries, 1):
-            medal = ["🥇", "🥈", "🥉"][i - 1] if top_n > 1 and i <= 3 else ""
-            lines.append(
-                f"{medal} **{e['price']:.1f} ¢/L** — {e['brand']}{age_note(e['changed'])}\n"
-                f"  {e['station']}, {e['address']}"
-            )
+        lines = station_lines(entries, medals=top_n > 1)
         while len("\n".join(lines)) > FIELD_LIMIT:
             lines.pop()
             shortened = True
@@ -445,7 +464,42 @@ def build_price_embed(
         embed.add_field(name=name, value=value, inline=False)
 
     if not shortened:
-        embed.set_footer(text=footer)
+        embed.set_footer(text=DATA_SOURCE)
+    return embed
+
+
+NEAR_TOP = 5
+NEAR_MAX_KM = 25
+
+
+def build_near_embed(
+    stations: list[dict], centre: nearby.Point, *, suburb: str, fuel_name: str, radius: int
+) -> discord.Embed:
+    """The cheapest stations around a suburb. `stations` are all those in the
+    region with that fuel, to compare with."""
+    found = nearby.within(stations, centre, radius)
+    if not found:
+        hint = "a bigger radius" if radius < NEAR_MAX_KM else "another suburb"
+        return discord.Embed(
+            title="⚠️ No Stations in Range",
+            description=f"No station within {radius} km of {suburb} has a price for {fuel_name}. Try {hint}.",
+            color=0xE17055,
+        )
+    best = found[0]["price"]
+    median = round(statistics.median(s["price"] for s in stations), 1)
+    gap = f"{abs(best - median):.1f}¢ {'under' if best < median else 'over'}" if best != median else "the same as"
+    which = f"Cheapest of {len(found)} stations" if len(found) > 1 else "The only station"
+    summary = (
+        f"{which} within {radius} km: {best:.1f}¢{age_note(found[0]['changed'])}, "
+        f"{gap} the {DEFAULT_REGION_NAME} median of {median:.1f}¢."
+    )
+    embed = discord.Embed(
+        title=f"📍 {fuel_name} near {suburb}",
+        description="\n".join([summary, "", *station_lines(found[:NEAR_TOP])]),
+        color=0x00B894,
+        timestamp=datetime.now(AEST),
+    )
+    embed.set_footer(text=f"Straight-line distances from the middle of the suburb's stations · {DATA_SOURCE}")
     return embed
 
 
@@ -463,17 +517,19 @@ class UnknownOption(app_commands.AppCommandError):
     """Raised before a command's first response; the message is for the user."""
 
 
-def resolve_option(kind: str, text: str, names: dict[int, str], see: str) -> tuple[int, str]:
+def resolve_option(kind: str, text: str, names: dict[int, str], see: str | None = None) -> tuple[int, str]:
     """(id, name) for an option. Discord sends the id when a suggestion was
-    picked, and otherwise whatever was typed: a name or a unique part of one."""
+    picked, and otherwise whatever was typed: a name or a unique part of one.
+    `see` is the command that lists the names, if there is one."""
     wanted = text.strip().lower()
     if wanted.isdecimal() and (int(wanted) in names or not names):  # no names: they haven't loaded yet
         return int(wanted), names.get(int(wanted), f"{kind.capitalize()} {int(wanted)}")
     found = [i for i, name in names.items() if name.lower() == wanted]
     found = found or [i for i, name in names.items() if wanted in name.lower()]
     if len(found) != 1:
+        other = f"see {see} for the names" if see else "try a neighbouring one: only those with a station are listed"
         raise UnknownOption(
-            f"I couldn't tell which {kind} “{text[:50]}” is. Pick one of the suggestions, or see {see} for the names."
+            f"I couldn't tell which {kind} “{text[:50]}” is. Pick one of the suggestions, or {other}."
         )
     return found[0], names[found[0]]
 
@@ -492,6 +548,39 @@ def resolve_fuel(text: str | None) -> tuple[set[int] | None, str]:
         return None, ""
     fuel_id, name = resolve_option("fuel type", text, fuel_names(), "/fuel-types")
     return {fuel_id}, f" • {name}"
+
+
+def suburb_centres() -> dict[int, nearby.Point]:
+    """Where the default region's suburbs are, by id, going by the latest stations."""
+    _, (sites, _) = _price_cache.get((DEFAULT_REGION_LEVEL, DEFAULT_REGION_ID), (0, ([], [])))
+    return nearby.suburb_centres(sites)
+
+
+def region_suburbs() -> dict[int, str]:
+    """The default region's suburbs with a station. Worked out when needed, as
+    the stations and the names refresh separately."""
+    return {i: SUBURB_NAMES[i] for i in suburb_centres() if i in SUBURB_NAMES}
+
+
+def resolve_suburb(text: str) -> tuple[str, nearby.Point]:
+    """(name, centre) of a suburb."""
+    names = region_suburbs()
+    if not names:
+        raise UnknownOption("I'm still loading the suburbs. Try again in a few minutes.")
+    suburb_id, name = resolve_option("suburb", text, names)
+    return name, suburb_centres()[suburb_id]
+
+
+async def suburb_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    current_lower = current.lower()
+    matches = [
+        app_commands.Choice(name=name, value=str(sid))
+        for sid, name in sorted(region_suburbs().items(), key=lambda x: x[1])
+        if current_lower in name.lower()
+    ]
+    return matches[:25]
 
 
 async def region_autocomplete(
@@ -1008,6 +1097,49 @@ async def fuel_search_command(
 
     except Exception:
         log.exception("Error in /fuel-search command")
+        await interaction.followup.send(
+            embed=discord.Embed(
+                title="❌ Error",
+                description="Something went wrong. Try again later.",
+                color=0xD63031,
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# /fuel-near command — around a suburb of the default region
+# ---------------------------------------------------------------------------
+
+
+@bot.tree.command(name="fuel-near", description=f"Cheapest fuel around a suburb in {DEFAULT_REGION_NAME}")
+@app_commands.describe(
+    suburb="Suburb to search around",
+    fuel_type="Fuel type (default: Unleaded)",
+    radius=f"How far to look, in km (1-{NEAR_MAX_KM}, default 5)",
+)
+@app_commands.autocomplete(suburb=suburb_autocomplete, fuel_type=fuel_type_autocomplete)
+@user_cooldown()
+async def fuel_near_command(
+    interaction: discord.Interaction,
+    suburb: str,
+    fuel_type: str | None = None,
+    radius: app_commands.Range[int, 1, NEAR_MAX_KM] = 5,
+):
+    suburb_name, centre = resolve_suburb(suburb)
+    unleaded = "2"
+    fuel_id, fuel_name = resolve_option("fuel type", fuel_type or unleaded, fuel_names(), "/fuel-types")
+    await interaction.response.defer(thinking=True)
+
+    try:
+        sites, prices = await fetch_prices(DEFAULT_REGION_LEVEL, DEFAULT_REGION_ID)
+        by_fuel = find_best_prices(sites, prices, fuel_ids={fuel_id}, top_n=None)
+        embed = build_near_embed(
+            sum(by_fuel.values(), []), centre, suburb=suburb_name, fuel_name=fuel_name, radius=radius
+        )
+        await interaction.followup.send(embed=embed)
+
+    except Exception:
+        log.exception("Error in /fuel-near command")
         await interaction.followup.send(
             embed=discord.Embed(
                 title="❌ Error",
