@@ -225,6 +225,7 @@ After each snapshot the bot writes `data/public/status.json`, so a dashboard on 
 
 - `updated`: when the prices were read (UTC). If it's more than an hour or two old, the bot has stopped getting prices.
 - `cheapest`: up to 3 stations, for the fuel in `fuel`. They are within `radiusKm` of `area` if you set `STATUS_SUBURB`, or anywhere in the region if not. Prices that haven't moved for 30 days are left out.
+- `more`: the same `fuel`, `area`, `radiusKm` and `cheapest` for each fuel in `STATUS_MORE_FUEL_IDS`, in that order.
 - `cycle`: what the bot makes of the price cycle. `action` is `fill`, `wait` or `none`. `day` is null when there's no regular cycle to count in. The whole of `cycle` is null if the fuel is a different kind from the one the alerts track, such as diesel prices with unleaded alerts.
 
 To share it with another container, mount the `data/public` folder read-only. Don't mount the file itself: it's replaced each time, and the container would keep seeing the first one.

@@ -17,6 +17,7 @@ Commands:
 import asyncio
 import math
 import os
+import re
 import logging
 import statistics
 from collections import Counter
@@ -106,6 +107,9 @@ STATUS_FILE = os.environ.get("STATUS_FILE", "").strip() or os.path.join(
 STATUS_SUBURB = os.environ.get("STATUS_SUBURB", "").strip()  # blank = the whole default region
 STATUS_RADIUS_KM = max(1, _env_int("STATUS_RADIUS_KM", 5))
 STATUS_FUEL_ID = _env_int("STATUS_FUEL_ID", CYCLE_FUEL_ID)
+STATUS_MORE_FUEL_IDS = [  # other fuels to list the cheapest stations for, in order
+    int(i) for i in re.split(r"[,\s]+", os.environ.get("STATUS_MORE_FUEL_IDS", "")) if i.isdecimal()
+]
 # Petrol grades go up and down together, so the tracked fuel's cycle does for
 # all of them. It says nothing about diesel or LPG.
 PETROL_IDS = {2, 12, 5, 8}  # Unleaded, E10, Premium 95, Premium 98
@@ -845,8 +849,8 @@ async def maybe_send_cycle_alert(sites: list[dict], prices: list[dict]):
     log.info("Cycle alert sent: %s", status.phase)
 
 
-def status_stations(sites: list[dict], prices: list[dict]) -> tuple[str, int | None, list[dict]]:
-    """(area, radius in km or None, stations cheapest first) for the status file."""
+def status_stations(sites: list[dict], prices: list[dict], fuel_id: int) -> tuple[str, int | None, list[dict]]:
+    """(area, radius in km or None, stations cheapest first) for one fuel in the status file."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     # A price nobody has touched for a month may be a closed station's, and the
     # file has no room to say so.
@@ -854,7 +858,7 @@ def status_stations(sites: list[dict], prices: list[dict]) -> tuple[str, int | N
         p for p in prices
         if (changed := changed_at(p)) is not None and now - changed <= timedelta(days=OLD_PRICE_DAYS)
     ]
-    found = sum(find_best_prices(sites, current, fuel_ids={STATUS_FUEL_ID}, top_n=None).values(), [])
+    found = sum(find_best_prices(sites, current, fuel_ids={fuel_id}, top_n=None).values(), [])
     if STATUS_SUBURB:
         try:
             name, centre = resolve_suburb(STATUS_SUBURB)
@@ -865,29 +869,36 @@ def status_stations(sites: list[dict], prices: list[dict]) -> tuple[str, int | N
     return DEFAULT_REGION_NAME, None, found
 
 
+def status_fuel(sites: list[dict], prices: list[dict], fuel_id: int) -> dict:
+    area, radius, stations = status_stations(sites, prices, fuel_id)
+    return {
+        "fuel": ALL_FUEL_TYPES.get(fuel_id, CHART_FUELS.get(fuel_id, "Fuel")),
+        "area": area,
+        "radiusKm": radius,
+        "cheapest": [
+            {
+                "price": s["price"], "brand": s["brand"], "station": s["station"], "address": s["address"],
+                "km": round(s["km"], 1) if "km" in s else None,
+            }
+            for s in stations[:3]
+        ],
+    }
+
+
 async def write_status(sites: list[dict], prices: list[dict]):
     """Update the status file. Never raises: the snapshot and the alerts matter more."""
     if not prices:
         return  # the last file shows its age
     try:
         updated = datetime.now(timezone.utc)
-        area, radius, stations = status_stations(sites, prices)
         cycle = None
         if STATUS_FUEL_ID == CYCLE_FUEL_ID or {STATUS_FUEL_ID, CYCLE_FUEL_ID} <= PETROL_IDS:
             status, _ = await asyncio.to_thread(build_cycle, CYCLE_FUEL_ID)
             cycle = status_file.cycle_facts(status)
         await asyncio.to_thread(status_file.write, STATUS_FILE, {
             "updated": f"{updated:%Y-%m-%dT%H:%M:%SZ}",
-            "fuel": ALL_FUEL_TYPES.get(STATUS_FUEL_ID, CHART_FUELS.get(STATUS_FUEL_ID, "Fuel")),
-            "area": area,
-            "radiusKm": radius,
-            "cheapest": [
-                {
-                    "price": s["price"], "brand": s["brand"], "station": s["station"], "address": s["address"],
-                    "km": round(s["km"], 1) if "km" in s else None,
-                }
-                for s in stations[:3]
-            ],
+            **status_fuel(sites, prices, STATUS_FUEL_ID),
+            "more": [status_fuel(sites, prices, i) for i in STATUS_MORE_FUEL_IDS if i != STATUS_FUEL_ID],
             "cycle": cycle,
         })
     except Exception:

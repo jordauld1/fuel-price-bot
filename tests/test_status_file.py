@@ -141,6 +141,18 @@ def test_another_fuel_can_be_listed(bot, monkeypatch):
     assert data["fuel"] == "Diesel" and [s["price"] for s in data["cheapest"]] == [150.0]
 
 
+def test_more_fuels_are_listed_after_the_main_one(bot, monkeypatch):
+    assert bot.write()["more"] == []
+    monkeypatch.setattr(fuel_bot, "STATUS_SUBURB", "middleton")
+    monkeypatch.setattr(fuel_bot, "STATUS_MORE_FUEL_IDS", [3, 2, 14])  # the main fuel again is left out
+    data = bot.write()
+    assert data["fuel"] == "Unleaded" and [s["price"] for s in data["cheapest"]] == [164.5, 165.9, 179.9]
+    diesel, nobody_sells = data["more"]
+    assert (diesel["fuel"], diesel["area"], diesel["radiusKm"]) == ("Diesel", "Middleton", 5)
+    assert [(s["price"], s["station"]) for s in diesel["cheapest"]] == [(150.0, "Near")]
+    assert nobody_sells["cheapest"] == []
+
+
 @pytest.mark.parametrize("fuel_id, has_cycle", [(2, True), (12, True), (5, True), (8, True), (3, False), (14, False), (4, False)])
 def test_petrol_prices_never_give_advice_about_another_kind_of_fuel(bot, monkeypatch, fuel_id, has_cycle):
     monkeypatch.setattr(fuel_bot, "STATUS_FUEL_ID", fuel_id)
